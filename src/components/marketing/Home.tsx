@@ -8,7 +8,7 @@ import { ButtonLink } from "@/components/ui/Button";
 import type { Finding } from "@/lib/feed/types";
 import { compact, dateTimeUTC, multiple, percent } from "@/lib/format";
 import type { EvidenceItem } from "@/lib/research/types";
-import { cn } from "@/lib/ui/cn";
+import { cn } from "./cn";
 import { CallToAction } from "./CallToAction";
 import { loadHomeContent } from "./data";
 import { MomentumFinding } from "./Findings";
@@ -123,7 +123,7 @@ export async function HomeExamples() {
               if (!post) return null;
               return (
                 <li key={f.id} className="flex min-w-0 flex-col gap-2">
-                  <p className="text-small text-muted">{f.summary}</p>
+                  <p className="text-small font-medium text-fg">{f.title}</p>
                   <PostEvidence item={post} variant="compact" className="flex-1" />
                 </li>
               );
@@ -196,7 +196,7 @@ function FeaturedExample({ finding }: { finding: Finding }) {
       <div className="min-w-0">
         <ClassLabel classification={post.classification} withHelp />
         <h3 id="featured-title" className="mt-3 text-section text-fg">
-          {finding.summary}
+          {finding.title}
         </h3>
         <dl className="mt-7 flex flex-col divide-y divide-line border-y border-line">
           {figures.map((fig) => (

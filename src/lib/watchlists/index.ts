@@ -8,7 +8,7 @@ import type { Finding } from "@/lib/feed/types";
 import { isProvenExample } from "@/lib/intel/qualify";
 import { profileUrl } from "@/lib/intel/snowflake";
 import { CLASSIFICATION_LABEL } from "@/lib/intel/types";
-import { takeLimit } from "@/lib/limits";
+import { buckets, takeLimit } from "@/lib/limits";
 import { ResearchError } from "@/lib/research/errors";
 import { buildEvidenceItems, toEvidenceRow, type EvidenceRow } from "@/lib/research/evidence";
 import { originForSource, providerConfigured } from "@/lib/saved/posts";
@@ -66,7 +66,7 @@ const BLOCKED: ReadonlySet<string> = new Set(["removed", "quarantined"]);
 
 /** The per-customer daily counter of account lookups for watchlists. */
 export function watchReadBucket(userId: string): string {
-  return `watch-read:user:${userId}`;
+  return buckets.watchRead(userId);
 }
 
 export type WatchOptions = {

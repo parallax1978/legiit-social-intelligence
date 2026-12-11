@@ -287,7 +287,7 @@ const BALANCED: Policy = {
     maxConcurrentRunsPerUser: 2,
     signupsPerIpPerHour: 5,
   },
-  queue: { maxRunningJobs: 12, workerBatch: 4 },
+  queue: { maxRunningJobs: 16, workerBatch: 8 },
   email: { digestHourUtc: 14, alertsPerDay: 1 },
 };
 
@@ -321,7 +321,7 @@ const GROWTH: Policy = {
   background: { topicsPerCycle: 8, cycleMinutes: 30, maxConcurrentSweeps: 4, minDemand: 0 },
   discovery: { maxNewTopicsPerDay: 60, baselinesPerSweep: 8, relatedTopicsPerSweep: 12 },
   metrics: { refreshPostsPerCycle: 40, refreshMaxAgeDays: 5, refreshMinIntervalMinutes: 120 },
-  queue: { maxRunningJobs: 20, workerBatch: 6 },
+  queue: { maxRunningJobs: 24, workerBatch: 8 },
 };
 
 export const PRESETS: Record<"balanced" | "deep" | "growth", Policy> = {

@@ -36,7 +36,7 @@ export default function RankingsPage({ searchParams }: { searchParams: SearchPar
         </p>
       </header>
 
-      <div className="mt-10 grid gap-12 lg:grid-cols-[minmax(0,1fr)_22rem]">
+      <div className="mt-10 grid grid-cols-1 gap-12 lg:grid-cols-[minmax(0,1fr)_22rem]">
         <section aria-labelledby="ranking-list" className="flex min-w-0 flex-col gap-4">
           <h2 id="ranking-list" className="sr-only">
             The rankings

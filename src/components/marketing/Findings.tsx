@@ -4,8 +4,8 @@ import { PostEvidence } from "@/components/evidence/PostEvidence";
 import { Avatar } from "@/components/ui/Basics";
 import type { Finding, FindingBody } from "@/lib/feed/types";
 import { compact, plural } from "@/lib/format";
-import { cn } from "@/lib/ui/cn";
-import { RefText, ScopedEvidence, aliasesOf, findingScope } from "./EvidenceText";
+import { cn } from "./cn";
+import { RefText, ScopedEvidence, aliasesOf, citedAliases, findingScope } from "./EvidenceText";
 
 /**
  * Findings as public pages show them. Everything here renders what the library established:
@@ -22,6 +22,17 @@ const VOICE_LABEL: Record<BodyOf<"audience_voice">["voice_kind"], string> = {
   desire: "What people want",
   objection: "Objection",
   belief: "Belief",
+};
+
+const PATTERN_LABEL: Record<BodyOf<"pattern">["pattern_kind"], string> = {
+  hook: "Opening",
+  topic: "Subject",
+  angle: "Angle",
+  format: "Format",
+  structure: "Structure",
+  emotion: "Emotion",
+  timing: "Timing",
+  narrative: "Story",
 };
 
 /** "Early signal" for a signal, otherwise how many independent creators the evidence spans. */
@@ -44,7 +55,7 @@ function Kicker({ children, tone = "muted" }: { children: ReactNode; tone?: "mut
   return (
     <p
       className={cn(
-        "inline-flex items-center gap-1.5 text-small font-semibold",
+        "flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-small font-semibold",
         tone === "caution" ? "text-caution" : tone === "accent" ? "text-accent" : "text-muted",
       )}
     >
@@ -55,7 +66,7 @@ function Kicker({ children, tone = "muted" }: { children: ReactNode; tone?: "mut
 
 function FindingFrame({ id, children, className }: { id: string; children: ReactNode; className?: string }) {
   return (
-    <article id={id} className={cn("min-w-0 scroll-mt-24 border-t border-line pt-6", className)}>
+    <article id={id} className={cn("min-w-0 scroll-mt-24 border-t border-line pt-6 first:border-t-0 first:pt-0", className)}>
       {children}
     </article>
   );
@@ -65,7 +76,7 @@ function FindingFrame({ id, children, className }: { id: string; children: React
  * Standout posts
  * ---------------------------------------------------------------------------------------------- */
 
-/** One standout: the measured sentence written by code, the post itself, and the takeaway as interpretation. */
+/** One standout: its title, the post with its measured numbers, and the takeaway as interpretation. */
 export function StandoutFinding({ finding, headingLevel = "h3" }: { finding: Finding; headingLevel?: "h3" | "h4" }) {
   if (finding.body.kind !== "standout_post") return null;
   const post = finding.body.evidence[0];
@@ -73,7 +84,7 @@ export function StandoutFinding({ finding, headingLevel = "h3" }: { finding: Fin
   const Heading = headingLevel;
   return (
     <FindingFrame id={findingScope(finding.id)}>
-      <Heading className="text-item text-fg">{finding.summary}</Heading>
+      <Heading className="text-item text-fg">{finding.title}</Heading>
       <PostEvidence item={post} className="mt-4" />
       {finding.body.takeaway ? (
         <Interpretation className="mt-4">
@@ -109,7 +120,7 @@ export function MomentumFinding({ finding }: { finding: Finding }) {
         <span className="font-medium text-fg">What this rests on: </span>
         {body.basis}
       </p>
-      <ScopedEvidence items={body.evidence} scope={scope} visible={2} columns={2} className="mt-5" />
+      <ScopedEvidence items={body.evidence} scope={scope} cited={citedAliases([body.description])} visible={2} columns={2} className="mt-5" />
     </FindingFrame>
   );
 }
@@ -126,7 +137,7 @@ export function PatternFinding({ finding }: { finding: Finding }) {
   return (
     <FindingFrame id={scope}>
       <Kicker>
-        What keeps working <span className="font-normal text-subtle">· {evidenceLevelText(finding)}</span>
+        {PATTERN_LABEL[body.pattern_kind]} <span className="font-normal text-subtle">· {evidenceLevelText(finding)}</span>
       </Kicker>
       <h3 className="mt-2 text-item text-fg">{finding.title}</h3>
       <div className="mt-3 grid max-w-reading gap-3">
@@ -144,7 +155,7 @@ export function PatternFinding({ finding }: { finding: Finding }) {
           </Interpretation>
         ) : null}
       </div>
-      <ScopedEvidence items={body.evidence} scope={scope} visible={2} columns={2} className="mt-5" />
+      <ScopedEvidence items={body.evidence} scope={scope} cited={citedAliases([body.observed, body.interpretation])} visible={2} columns={2} className="mt-5" />
     </FindingFrame>
   );
 }
@@ -181,7 +192,14 @@ export function VoiceFinding({ finding }: { finding: Finding }) {
           ))}
         </ul>
       )}
-      <ScopedEvidence items={body.evidence} scope={scope} visible={3} variant="quote" className="mt-5" />
+      <ScopedEvidence
+        items={body.evidence}
+        scope={scope}
+        cited={citedAliases(body.kind === "audience_voice" ? [body.insight] : body.positions)}
+        visible={3}
+        variant="quote"
+        className="mt-5"
+      />
     </FindingFrame>
   );
 }
@@ -201,9 +219,7 @@ export function OpportunityFinding({ finding }: { finding: Finding }) {
   ].filter((r) => r.value.trim() !== "");
   return (
     <FindingFrame id={scope}>
-      <Kicker tone="accent">
-        Idea worth making <span className="font-normal text-subtle">· {evidenceLevelText(finding)}</span>
-      </Kicker>
+      <Kicker tone={finding.evidenceLevel === "signal" ? "caution" : "muted"}>{evidenceLevelText(finding)}</Kicker>
       <h3 className="mt-2 text-item text-fg">{finding.title}</h3>
       {body.hook ? (
         <blockquote className="mt-3 max-w-reading rounded-md bg-sunken px-4 py-3 text-[0.9375rem] leading-6 text-fg">
@@ -229,7 +245,7 @@ export function OpportunityFinding({ finding }: { finding: Finding }) {
           <p>{body.original_angle}</p>
         </Interpretation>
       ) : null}
-      <ScopedEvidence items={body.evidence} scope={scope} visible={2} columns={2} className="mt-5" />
+      <ScopedEvidence items={body.evidence} scope={scope} cited={citedAliases([body.why])} visible={2} columns={2} className="mt-5" />
     </FindingFrame>
   );
 }
@@ -290,7 +306,7 @@ export function CreatorFinding({ finding }: { finding: Finding }) {
           </p>
         </Interpretation>
       ) : null}
-      <ScopedEvidence items={body.evidence} scope={scope} visible={2} columns={2} className="mt-5" />
+      <ScopedEvidence items={body.evidence} scope={scope} cited={citedAliases([body.why])} visible={2} columns={2} className="mt-5" />
     </FindingFrame>
   );
 }

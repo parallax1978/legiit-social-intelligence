@@ -1,6 +1,6 @@
 import Link from "next/link";
 import { ButtonLink } from "@/components/ui/Button";
-import { cn } from "@/lib/ui/cn";
+import { cn } from "./cn";
 import { Band } from "./MarketingShell";
 
 /**

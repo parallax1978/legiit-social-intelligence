@@ -1,5 +1,5 @@
 import { CopyButton } from "@/components/ui/Small";
-import { cn } from "@/lib/ui/cn";
+import { cn } from "./cn";
 
 /**
  * A block of code or a command, shown exactly as typed, with a copy button. The text is rendered as

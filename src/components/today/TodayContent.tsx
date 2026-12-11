@@ -6,7 +6,7 @@ import { EmptyState, ErrorState, Notice, SectionHeading } from "@/components/ui/
 import { ButtonLink } from "@/components/ui/Button";
 import { TimeAgo } from "@/components/ui/Small";
 import { ReloadButton } from "@/components/shell/ReloadButton";
-import { TopicRail } from "@/components/topics/TopicRail";
+import { TopicRail, TopicStatusDot } from "@/components/topics/TopicRail";
 import { requestBrief } from "@/lib/agents/briefing";
 import { requireActor, type Actor } from "@/lib/auth/actor";
 import { requestTime } from "@/lib/auth/clock";
@@ -25,7 +25,7 @@ import { ProgressWatcher } from "./ProgressWatcher";
 import { SeenTracker } from "./SeenTracker";
 import { ShowMore } from "./ShowMore";
 import { WarmingUp } from "./WarmingUp";
-import { briefDayLabel, longDateIn, stripRefs } from "./wording";
+import { TOPIC_STATUS_LABEL, briefDayLabel, longDateIn, stripRefs } from "./wording";
 
 /** Findings shown at first per list; the rest are one click away. */
 const FIRST_SHOWN = 3;
@@ -67,6 +67,8 @@ export async function TodayContent() {
     <main className="page-x mx-auto w-full max-w-page flex-1 py-8 sm:py-10">
       <TodayHeader view={view} now={now} timeZone={profile?.timezone ?? null} warming={warming} resolving={resolving} />
 
+      <MobileShortcuts topics={view.topics} />
+
       {!actor.emailVerified ? (
         <Notice
           tone="caution"
@@ -97,7 +99,7 @@ export async function TodayContent() {
           )}
         </div>
 
-        <aside aria-label="Your topics and questions" className="space-y-6 lg:sticky lg:top-24 lg:self-start">
+        <aside aria-label="Your topics and questions" className="space-y-6 lg:self-start">
           <TopicRail
             topics={view.topics}
             suggestions={suggestions.map((s) => ({ id: s.id, name: s.name, reason: s.reason }))}
@@ -188,6 +190,34 @@ function TodayHeader({
         </p>
       ) : null}
     </header>
+  );
+}
+
+/** Phones: the rail sits below the findings, so its essentials are one tap away from the top. */
+function MobileShortcuts({ topics }: { topics: TodayView["topics"] }) {
+  const shown = topics.slice(0, 4);
+  const more = topics.length - shown.length;
+  return (
+    <div className="mt-5 flex flex-wrap items-center gap-x-3 gap-y-2 lg:hidden">
+      {shown.length > 0 ? (
+        <ul className="flex flex-wrap items-center gap-2" aria-label="Your topics">
+          {shown.map((topic) => (
+            <li key={topic.id} className="inline-flex h-7 max-w-48 items-center gap-1.5 rounded-full border border-line bg-surface px-2.5 text-small text-fg">
+              <TopicStatusDot status={topic.status} />
+              <span className="truncate">{topic.name}</span>
+              <span className="sr-only">: {TOPIC_STATUS_LABEL[topic.status]}</span>
+            </li>
+          ))}
+          {more > 0 ? <li className="text-small text-muted">+{more} more</li> : null}
+        </ul>
+      ) : null}
+      <a href="#your-topics" className="text-small font-medium text-accent hover:underline">
+        {topics.length > 0 ? "Manage topics" : "Add topics"}
+      </a>
+      <a href="#ask-anything" className="text-small font-medium text-accent hover:underline">
+        Ask anything
+      </a>
+    </div>
   );
 }
 

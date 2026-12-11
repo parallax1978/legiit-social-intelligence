@@ -504,6 +504,20 @@ describe("ingestion gate", () => {
     expect((await postRow(ids.a)).views).not.toBe(330);
   });
 
+  it("never stores a post that was taken down on request before it was ever stored", async () => {
+    const gone = candidate(handle.m1, ago(3 * HOUR), { views: 4200 });
+    const request = rows(
+      await svc().from("removal_requests").insert({ kind: "post", reference: `https://x.com/i/status/${gone.id}`, status: "done", resolved_at: new Date().toISOString() }).select("id"),
+    )[0] as { id: string };
+    try {
+      const result = await ingest(outcome([gone], T_OBS1), randomUUID());
+      expect(result.rejections).toMatchObject({ blocked_post: 1 });
+      expect(rows(await svc().from("posts").select("id").eq("platform_post_id", gone.id))).toEqual([]);
+    } finally {
+      await svc().from("removal_requests").delete().eq("id", request.id);
+    }
+  });
+
   it("brings back a post that had become unavailable when it is seen again", async () => {
     rows(await svc().from("posts").update({ status: "unavailable", status_reason: "not found" }).eq("id", ids.loose).select("id"));
     expect(await getPosts([ids.loose])).toEqual([]);

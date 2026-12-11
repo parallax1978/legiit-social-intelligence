@@ -39,7 +39,7 @@ export default function CreatorsPage({ searchParams }: { searchParams: SearchPar
       title="Creator reports"
       description="See how any public X account really performs: what it usually achieves, how often its posts break out, and what its best posts have in common."
     >
-      <div className="grid gap-12 lg:grid-cols-[minmax(0,1fr)_20rem]">
+      <div className="grid grid-cols-1 gap-12 lg:grid-cols-[minmax(0,1fr)_20rem]">
         <div className="flex min-w-0 flex-col gap-12">
           <section aria-labelledby="new-report" className="flex flex-col gap-5 rounded-lg border border-line bg-surface p-5 sm:p-6">
             <h2 id="new-report" className="text-section text-fg">

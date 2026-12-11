@@ -1443,7 +1443,7 @@ describe("offline writeReport", () => {
     }
     // No number in the writing that the evidence does not hold: the writer quotes none at all.
     expect(JSON.stringify({ ...draft, limitations: [] }).replace(/\[P\d+\]|"P\d+"/g, "")).not.toMatch(/\d/);
-    expect(draft.limitations).toEqual(["Only two weeks were examined.", "Demo mode: this report was written by the built-in test provider from generated sample posts, not from live posts on X."]);
+    expect(draft.limitations).toEqual(["Only two weeks were examined.", "Demo mode: this report was written from generated sample posts, not from live posts on X."]);
     expect(draft.headline).toBe("What is working in Technical SEO right now");
     expect(draft.followups.length).toBeGreaterThanOrEqual(1);
 

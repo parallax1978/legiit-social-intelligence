@@ -586,8 +586,10 @@ describe("referral statistics", () => {
       { referrer_user_id: referrer.id, referred_user_id: referred[0].id, code: profile.referral_code, status: "signed_up", created_at: day(3) },
       { referrer_user_id: referrer.id, referred_user_id: referred[1].id, code: profile.referral_code, status: "verified", created_at: day(2), verified_at: day(1) },
       { referrer_user_id: referrer.id, referred_user_id: referred[2].id, code: profile.referral_code, status: "active", created_at: day(1), verified_at: day(1) },
-    ]);
+    ]).select("id");
     if (referrals.error) throw new Error(referrals.error.message);
+    const referralRowIds = (referrals.data ?? []).map((r) => r.id);
+    expect(referralRowIds).toHaveLength(3);
 
     const actor = actorFor(referrer);
     const policy = await getPolicy({ fresh: true });
@@ -616,6 +618,13 @@ describe("referral statistics", () => {
     const secondPage = await listReferrals(actor, { limit: 2, cursor: firstPage.nextCursor });
     expect(secondPage.items.map((i) => i.status)).toEqual(["signed_up"]);
     expect(secondPage.nextCursor).toBeNull();
+    // The cursor travels in the page address: it carries no sign-up time (the list shows the day
+    // only) and no row id.
+    const cursorText = Buffer.from(firstPage.nextCursor ?? "", "base64url").toString("utf8");
+    expect(cursorText).not.toMatch(/\d{2}:\d{2}/);
+    for (const id of referralRowIds) expect(cursorText).not.toContain(id);
+    // A forged cursor starts from the top instead of failing.
+    expect((await listReferrals(actor, { limit: 2, cursor: "not-a-cursor" })).items.map((i) => i.status)).toEqual(["active", "verified"]);
 
     const everything = JSON.stringify({ stats, list, firstPage, secondPage });
     for (const person of referred) {
@@ -794,6 +803,49 @@ describe("removal requests", () => {
     expect(await findingStatus(mixed)).toBe("active");
     expect(await getSharedSnapshot(creatorLink.token)).toBeNull();
   });
+
+  it("judges a finding on all of its evidence, past the 1,000 rows one read returns", async () => {
+    // A creator with more posts than one read returns, a finding resting only on them and one that
+    // also rests on another creator's post. Every link must be read before deciding.
+    const many = await insertCreator("mx");
+    const base = (BigInt(Date.now() - 40 * 3_600_000) - X_EPOCH_MS) << 22n;
+    const count = 1_050;
+    const rows = Array.from({ length: count }, (_, i) => {
+      const platformPostId = (base + BigInt(i)).toString();
+      return {
+        platform: "x",
+        platform_post_id: platformPostId,
+        creator_id: many.id,
+        url: `https://x.com/${many.handle}/status/${platformPostId}`,
+        text: `Bulk post ${suffix} ${i}`,
+        posted_at: new Date(Date.now() - 40 * 3_600_000).toISOString(),
+        post_type: "original",
+        media_type: "none",
+        status: "active",
+      };
+    });
+    const inserted = await svc().from("posts").insert(rows).select("id");
+    if (inserted.error) throw new Error(inserted.error.message);
+    const ids = (inserted.data ?? []).map((r) => r.id);
+    expect(ids).toHaveLength(count);
+    // The other creator's post gets an id that sorts after every other one and is linked last, so
+    // in any order the database returns the links in, a read cut off at 1,000 rows misses it.
+    const lastId = `ffffffff-ffff-4fff-bfff-${Array.from({ length: 12 }, () => Math.floor(Math.random() * 16).toString(16)).join("")}`;
+    const outsider = await svc()
+      .from("posts")
+      .insert({ ...rows[0], id: lastId, platform_post_id: snowflake(), creator_id: beta.id, url: `https://x.com/${beta.handle}/status/1`, text: `Outsider ${suffix}` })
+      .select("id")
+      .single();
+    if (outsider.error) throw new Error(outsider.error.message);
+    const onlyMany = await insertFinding(ids.slice(0, 5));
+    const mixedMany = await insertFinding([...ids, lastId]);
+
+    const request = await submit({ kind: "creator", reference: `@${many.handle}` }, newIp());
+    const outcome = await resolveRemovalRequest(adminActor, request, "remove");
+    expect(outcome).toMatchObject({ creatorRemoved: true, postsQuarantined: count, findingsHidden: 1 });
+    expect(await findingStatus(onlyMany)).toBe("hidden");
+    expect(await findingStatus(mixedMany)).toBe("active");
+  }, LONG);
 
   it("rejecting leaves the content in place, and removing an unknown account keeps it out", async () => {
     const zeta = await insertCreator("ze", { isPublic: true });

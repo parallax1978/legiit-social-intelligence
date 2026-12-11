@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { cn } from "@/lib/ui/cn";
+import { cn } from "./cn";
 
 /**
  * The layout of a policy page: title, date, a short summary, a contents list and numbered

@@ -1254,7 +1254,7 @@ function reportWire(input: WriteReportInput, evidence: readonly EvidenceItem[]):
     debates,
     opportunities: opportunityWires(subject, input.brief.audience, proof, 2),
     creators,
-    limitations: [...input.caveats.slice(0, 4).map((caveat) => oneLine(caveat, 280)), "Demo mode: this report was written by the built-in test provider from generated sample posts, not from live posts on X."],
+    limitations: [...input.caveats.slice(0, 4).map((caveat) => oneLine(caveat, 280)), "Demo mode: this report was written from generated sample posts, not from live posts on X."],
     followups: [`Which openings work best for ${subject}?`, `Which smaller accounts are worth following for ${subject}?`, `What are people asking about ${subject}?`].map((entry) => oneLine(entry, 200)),
     answer,
     headline: oneLine(evidence.length === 0 ? `No usable posts on ${subject} in this window` : `What is working in ${subject} right now`, 160),

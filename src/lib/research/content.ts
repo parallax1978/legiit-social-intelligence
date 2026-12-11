@@ -75,6 +75,7 @@ const NEEDS_SOURCE = "Choose a research result or an idea to build on.";
 const FAILED_NOTE = "We couldn't write these drafts just now. Please try again in a moment.";
 const TOO_CLOSE_NOTE = "We couldn't write drafts different enough from the posts they are based on. Try asking for a different format or angle.";
 const SOURCE_GONE_NOTE = "The research these drafts were based on is no longer available.";
+const DELETED_NOTE = "These drafts were deleted before they were finished.";
 
 const DraftSourceSchema = z.object({
   session_id: z.string().nullable().default(null),
@@ -177,8 +178,38 @@ export async function listDrafts(
 
 export async function deleteDraft(actor: Actor, draftId: string): Promise<boolean> {
   if (!isUuid(draftId)) return false;
-  const rows = unwrapRows(await svc().from("content_drafts").delete().eq("id", draftId).eq("user_id", actor.userId).select("id"), "delete draft");
-  return rows.length > 0;
+  const rows = unwrapRows(await svc().from("content_drafts").delete().eq("id", draftId).eq("user_id", actor.userId).select("id, status"), "delete draft");
+  if (rows.length === 0) return false;
+  // A draft deleted while it was still being written would otherwise leave the conversation turn
+  // that asked for it waiting for ever (and the conversation refusing new messages).
+  if (rows[0].status === "pending") await releaseDraftMessages(actor.userId, draftId);
+  return true;
+}
+
+async function releaseDraftMessages(userId: string, draftId: string): Promise<void> {
+  const messages = unwrapRows(
+    await svc().from("research_messages").select("id, data").eq("user_id", userId).eq("role", "assistant").eq("kind", "content").eq("status", "pending").eq("data->>draft_id", draftId),
+    "load draft messages",
+  );
+  for (const message of messages) {
+    unwrap(
+      await svc().from("research_messages").update({ status: "failed", content: DELETED_NOTE }).eq("id", message.id).eq("user_id", userId).eq("status", "pending").select("id"),
+      "close draft message",
+    );
+    const replyTo = replyToOf(message.data);
+    if (replyTo) {
+      unwrap(
+        await svc().from("research_messages").update({ status: "complete" }).eq("id", replyTo).eq("user_id", userId).eq("status", "pending").select("id"),
+        "complete draft request",
+      );
+    }
+  }
+}
+
+function replyToOf(data: unknown): string | null {
+  if (!data || typeof data !== "object" || Array.isArray(data)) return null;
+  const value = (data as Record<string, unknown>)["reply_to"];
+  return typeof value === "string" && isUuid(value) ? value : null;
 }
 
 /* ------------------------------------------------------------------------------------------------
@@ -337,7 +368,10 @@ async function loadMaterial(userId: string, source: DraftSource): Promise<Materi
   if (source.finding_id) {
     const finding = await getFinding(source.finding_id);
     if (!finding || finding.body.evidence.length === 0) return null;
-    return { evidence: finding.body.evidence.slice(0, EVIDENCE_MAX), insights: findingDigest(finding), brief: null, subject: finding.topic?.name ?? finding.title };
+    // A Low reach post is never something to learn from, whatever a stored finding holds.
+    const evidence = finding.body.evidence.filter((e) => e.classification !== "unqualified").slice(0, EVIDENCE_MAX);
+    if (evidence.length === 0) return null;
+    return { evidence, insights: findingDigest(finding), brief: null, subject: finding.topic?.name ?? finding.title };
   }
   return null;
 }
@@ -399,9 +433,8 @@ async function settleMessages(userId: string, draftId: string, status: "complete
   );
   for (const message of messages) {
     unwrap(await svc().from("research_messages").update({ status, content: text }).eq("id", message.id).eq("user_id", userId).select("id"), "settle draft message");
-    const data = message.data;
-    const replyTo = data && typeof data === "object" && !Array.isArray(data) ? data["reply_to"] : null;
-    if (typeof replyTo === "string" && isUuid(replyTo)) {
+    const replyTo = replyToOf(message.data);
+    if (replyTo) {
       unwrap(
         await svc().from("research_messages").update({ status: "complete" }).eq("id", replyTo).eq("user_id", userId).eq("status", "pending").select("id"),
         "complete draft request",
@@ -435,6 +468,22 @@ export async function runContent(draftId: string, ctx: JobContext, now: Date): P
   if (!row) return { skipped: "not_found" };
   if (row.status !== "pending") return { skipped: "not_pending" };
 
+  try {
+    return await writeDraft(row, ctx, now);
+  } catch (err) {
+    // Retried while attempts remain; after the last one (or an error no retry can fix) the draft is
+    // closed as failed and the unit given back, so the conversation that asked for it moves on.
+    if (isRetryable(err) && !ctx.isLastAttempt) throw err;
+    const code = err instanceof Error && "code" in err && typeof err.code === "string" ? err.code : "error";
+    await logEvent("warn", "research.content", "A draft could not be written", { draftId, code }, code);
+    const summary = await failDraft(row, FAILED_NOTE, now, { refund: true });
+    if (!isRetryable(err)) throw err;
+    return summary;
+  }
+}
+
+async function writeDraft(row: DraftRow, ctx: JobContext, now: Date): Promise<ContentSummary> {
+  const draftId = row.id;
   const actor = await actorForUser(row.user_id);
   if (!actor) return failDraft(row, SOURCE_GONE_NOTE, now, { refund: false });
   const source = DraftSourceSchema.safeParse(row.source);
@@ -458,17 +507,7 @@ export async function runContent(draftId: string, ctx: JobContext, now: Date): P
     focus: await loadFocus(row.user_id),
   };
 
-  let first: ContentDraft;
-  try {
-    first = (await writeContent(call, { ...base, count, avoid: [] })).data;
-  } catch (err) {
-    if (isRetryable(err) && !ctx.isLastAttempt) throw err;
-    const code = err instanceof Error && "code" in err && typeof err.code === "string" ? err.code : "error";
-    await logEvent("warn", "research.content", "A draft could not be written", { draftId, code }, code);
-    const summary = await failDraft(row, FAILED_NOTE, now, { refund: true });
-    if (!isRetryable(err)) throw err;
-    return summary;
-  }
+  const first: ContentDraft = (await writeContent(call, { ...base, count, avoid: [] })).data;
 
   const known = new Set(material.evidence.map((e) => e.alias));
   const sources = material.evidence.map((e) => e.text);
@@ -500,7 +539,7 @@ export async function runContent(draftId: string, ctx: JobContext, now: Date): P
   addTextSupport(support, source.data.request);
   let flagged = 0;
   const items = slots.map((slot) => {
-    const raws = [...checkFigures(`${slot.body}\n${slot.notes ?? ""}`, support).unsupported.map((f) => f.raw), ...inventedResults(slot.body, support)];
+    const raws = [...checkFigures(`${slot.label}\n${slot.body}\n${slot.notes ?? ""}`, support).unsupported.map((f) => f.raw), ...inventedResults(slot.body, support)];
     if (raws.length === 0) return slot;
     flagged++;
     const note = checkNote(raws);

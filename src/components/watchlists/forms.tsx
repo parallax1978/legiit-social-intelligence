@@ -175,7 +175,7 @@ export function AddTopicForm({ listId, topics, disabled }: { listId: string; top
       <input type="hidden" name="id" value={listId} />
       <Field label="Add a topic" htmlFor={`${id}-topic`} error={state.fieldErrors?.topic}>
         <div className="flex flex-col gap-3 sm:flex-row">
-          <Select id={`${id}-topic`} name="topic" defaultValue="" disabled={disabled} required>
+          <Select id={`${id}-topic`} name="topic" defaultValue="" disabled={disabled} required className="min-w-0">
             <option value="" disabled>
               Choose a topic
             </option>

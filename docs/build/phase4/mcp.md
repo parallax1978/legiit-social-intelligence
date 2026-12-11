@@ -14,3 +14,19 @@ PROTOCOL (Streamable HTTP, stateless, JSON responses)
 - Authentication: Authorization: Bearer <API key> on every request (401 with WWW-Authenticate: Bearer when missing or invalid); per-tool scope checks; the same rate limits and allowances as the REST API. Validate the Origin header when present (allow the site's own origin and absent origins; refuse others) per the transport's security guidance.
 - Tool results: compact JSON in structuredContent plus a short text summary in content; full reports only with detail: "full"; get_research supports wait_seconds ≤ 50 (poll the stored run, never block a worker).
 - Tests: initialize/version negotiation, tools/list, every tool with the demo provider, scope refusal, bad key, cross-account isolation, malformed requests.
+## Integration notes from the layers already built (binding; same as the REST API brief)
+
+- Browser extension (docs/build/reports/extension-build-report.md, extension/lib/api.js): requests carry
+  `X-Legiit-Client: extension/<version>`. Record such requests as coming from the extension: research session
+  origin "extension", SaveSource "extension", creator report `via: "extension"`. `GET /me` returns the account
+  email and name, the key's scopes and the allowances. `POST /investigate` answers 202 `{session_id, run_id}`;
+  `POST /creators/reports` answers 202 `{report_id}`; errors are `{error:{code,message}}`, a 429 carries
+  `allowance_reached` or `rate_limited` with `Retry-After`. /api/v1 never redirects and always answers JSON.
+  Check the extension's unit tests still pass against your responses (`npx vitest run tests/unit/extension-*`).
+- Collections: a "paused" refusal (customer research paused by the operator) maps to 503; "unavailable" is not
+  retried automatically; saved posts are labelled by `classLabel`, never by `evidence.role`. Saving an unknown
+  post reads it at once (confirmed email, 40 a day) and is refused while customer research is paused.
+- Creators: pass the client address (clientIp) for anonymous creator reports and call
+  `after(() => requestWorkerRun())` after queueing any job (research, follow-up, content, creator report, save
+  read).
+- Research start (src/lib/research/sessions.ts startResearch) never wakes the worker itself: request code does.

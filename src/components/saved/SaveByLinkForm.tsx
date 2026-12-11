@@ -36,7 +36,7 @@ export function SaveByLinkForm({ noteMax, tagMax, maxTags }: { noteMax: number; 
           aria-describedby={urlError ? `${id}-url-error` : `${id}-url-hint`}
         />
       </Field>
-      <div className="grid gap-4 sm:grid-cols-2">
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
         <Field label="Note" htmlFor={`${id}-note`} optional hint={`Up to ${noteMax} characters. Only you can see it.`}>
           <Input id={`${id}-note`} name="note" maxLength={noteMax} autoComplete="off" defaultValue={values?.note ?? ""} aria-describedby={`${id}-note-hint`} />
         </Field>

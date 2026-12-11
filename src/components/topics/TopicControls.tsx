@@ -28,7 +28,7 @@ export function AddTopicForm({ disabled = false, disabledReason, className }: { 
           id="add-topic"
           name="topic"
           defaultValue={state.value}
-          placeholder="e.g. email marketing for online shops"
+          placeholder="e.g. email marketing"
           maxLength={1500}
           required
           disabled={disabled}

@@ -1,7 +1,7 @@
 import type { ReactNode } from "react";
 import { PostEvidence, PostQuote } from "@/components/evidence/PostEvidence";
 import type { EvidenceItem } from "@/lib/research/types";
-import { cn } from "@/lib/ui/cn";
+import { cn } from "./cn";
 
 /**
  * Text and evidence of one finding on a page that shows several findings.
@@ -92,13 +92,28 @@ export function aliasesOf(items: readonly EvidenceItem[]): Set<string> {
   return new Set(items.map((e) => e.alias));
 }
 
+/** The aliases a finding's text cites with [P3] markers, in any of the given texts. */
+export function citedAliases(texts: readonly (string | null | undefined)[]): Set<string> {
+  const cited = new Set<string>();
+  for (const text of texts) {
+    if (!text) continue;
+    for (const m of text.matchAll(MARKERS)) {
+      if (!m[1]) continue;
+      for (const ref of m[1].split(",")) cited.add(ref.trim());
+    }
+  }
+  return cited;
+}
+
 /**
  * The posts behind a finding, each with its reference label. The first `visible` are shown; the
- * rest sit behind a disclosure so a finding never turns into a wall of posts.
+ * rest sit behind a disclosure so a finding never turns into a wall of posts. Posts the text cites
+ * (`cited`) come first, so a chip in the text points at a post the reader can already see.
  */
 export function ScopedEvidence({
   items,
   scope,
+  cited,
   visible = 3,
   variant = "compact",
   columns = 1,
@@ -106,14 +121,16 @@ export function ScopedEvidence({
 }: {
   items: readonly EvidenceItem[];
   scope: string;
+  cited?: ReadonlySet<string>;
   visible?: number;
   variant?: "compact" | "quote";
   columns?: 1 | 2;
   className?: string;
 }) {
   if (items.length === 0) return null;
-  const shown = items.slice(0, visible);
-  const more = items.slice(visible);
+  const ordered = cited && cited.size > 0 ? [...items.filter((e) => cited.has(e.alias)), ...items.filter((e) => !cited.has(e.alias))] : items;
+  const shown = ordered.slice(0, visible);
+  const more = ordered.slice(visible);
   const grid = cn("grid gap-4", columns === 2 && variant === "compact" && "md:grid-cols-2");
   const render = (e: EvidenceItem) => (
     <div key={`${e.alias}-${e.post_id}`} id={evidenceAnchor(scope, e.alias)} className="min-w-0 scroll-mt-24">

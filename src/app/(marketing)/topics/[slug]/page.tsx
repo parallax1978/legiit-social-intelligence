@@ -12,7 +12,7 @@ import { EmptyState, ErrorState, Skeleton, SkeletonText } from "@/components/ui/
 import { ButtonLink } from "@/components/ui/Button";
 import type { Finding } from "@/lib/feed/types";
 import type { PublicTopicPage } from "@/lib/feed/public";
-import { dateUTC, plural } from "@/lib/format";
+import { dateUTC } from "@/lib/format";
 
 const PLACEHOLDER = "__placeholder__";
 

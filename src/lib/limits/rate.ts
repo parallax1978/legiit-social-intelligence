@@ -161,6 +161,10 @@ export const buckets = {
   topicAdditions: (userId: string) => `topics:add:user:${userId}`,
   /** Bio-code checks when a creator verifies their account. */
   verifyBio: (userId: string) => `verify-bio:user:${userId}`,
+  /** Reads of posts a customer saved by link that were not in the library yet (daily). */
+  saveRead: (userId: string) => `save-read:user:${userId}`,
+  /** Look-ups of creators a customer added to a watchlist (daily). */
+  watchRead: (userId: string) => `watch-read:user:${userId}`,
 } as const;
 
 /**
@@ -176,6 +180,8 @@ export function accountBucketNames(account: { userId: string; email: string | nu
     buckets.apiKeyCreate(account.userId),
     buckets.topicAdditions(account.userId),
     buckets.verifyBio(account.userId),
+    buckets.saveRead(account.userId),
+    buckets.watchRead(account.userId),
     ...account.usageKinds.map((kind) => buckets.usage(kind, account.userId)),
     ...account.apiKeyIds.map((id) => buckets.apiKey(id)),
   ];

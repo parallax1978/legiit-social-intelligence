@@ -84,10 +84,24 @@ async function stalledAmong(runIds: readonly string[], staleBefore: Date): Promi
  * One run's problem never stops the others. `runIds` limits the check to these runs (an operator
  * recovering one run by hand; tests).
  */
+/** Pages examined per pass: slow runs that still hold live jobs must not hide truly stalled ones behind them. */
+const STALL_PAGE = 50;
+const STALL_PAGES = 10;
+
+async function allStalledRuns(staleBefore: Date): Promise<Run[]> {
+  const out: Run[] = [];
+  for (let page = 0; page < STALL_PAGES; page++) {
+    const batch = await findStalledRuns(staleBefore, STALL_PAGE, page * STALL_PAGE);
+    out.push(...batch);
+    if (batch.length < STALL_PAGE) break;
+  }
+  return out;
+}
+
 export async function recoverRuns(now: Date, opts: { runIds?: readonly string[] } = {}): Promise<{ requeued: number; closed: number }> {
   const result = { requeued: 0, closed: 0 };
   const staleBefore = new Date(now.getTime() - STALL_MS);
-  const stalled = opts.runIds ? await stalledAmong(opts.runIds, staleBefore) : await findStalledRuns(staleBefore);
+  const stalled = opts.runIds ? await stalledAmong(opts.runIds, staleBefore) : await allStalledRuns(staleBefore);
   for (const run of stalled) {
     try {
       if (await hasLiveJobForRun(run.id)) continue;

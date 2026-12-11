@@ -35,6 +35,8 @@ type SessionRow = Database["intel"]["Tables"]["research_sessions"]["Row"];
 
 const HISTORY_TURNS = 6;
 const FAILED_REPLY = "I couldn't answer that just now. Please try again in a moment.";
+const DRAFT_FAILED_REPLY = "We couldn't write these drafts just now. Please try again in a moment.";
+const DRAFT_GONE_REPLY = "These drafts were deleted before they were finished.";
 
 const CALL_ORIGIN: Record<SessionOrigin, CallOrigin> = { app: "user", api: "api", mcp: "mcp", extension: "extension" };
 
@@ -157,12 +159,18 @@ export async function runFollowUp(messageId: string, ctx: JobContext, now: Date)
   if (!message) return { skipped: "not_found" };
   if (message.role !== "user" || message.status !== "pending" || message.run_id !== null) return { skipped: "not_pending" };
   if (await hasReply(message)) {
-    // An earlier attempt already replied; only the status change was lost. (A pending draft reply completes it later.)
-    const pendingDraft = unwrapRows(
-      await svc().from("research_messages").select("id").eq("session_id", message.session_id).eq("user_id", message.user_id).eq("data->>reply_to", message.id).eq("status", "pending").limit(1),
+    // An earlier attempt already replied; only the status change was lost. A pending draft reply is
+    // completed by the content job — or here, when that job already finished before the reply existed.
+    const pendingReplies = unwrapRows(
+      await svc().from("research_messages").select("id, data").eq("session_id", message.session_id).eq("user_id", message.user_id).eq("data->>reply_to", message.id).eq("status", "pending"),
       "check pending reply",
     );
-    if (pendingDraft.length === 0) await setStatus(message, "complete");
+    let waiting = false;
+    for (const pending of pendingReplies) {
+      const draftId = pending.data && typeof pending.data === "object" && !Array.isArray(pending.data) ? pending.data["draft_id"] : null;
+      if (typeof draftId !== "string" || !(await settleContentReply(message, pending.id, draftId))) waiting = true;
+    }
+    if (!waiting) await setStatus(message, "complete");
     return { skipped: "answered" };
   }
   const session = unwrap(
@@ -202,7 +210,12 @@ export async function runFollowUp(messageId: string, ctx: JobContext, now: Date)
     }
 
     const route = state.route;
-    if (route.route === "answer" && (await answerFromEvidence(message, context, report, call, ctx, now))) return { route: "answer" };
+    if (route.route === "answer") {
+      if (await answerFromEvidence(message, context, report, call, ctx, now)) return { route: "answer" };
+      // The evidence in hand cannot answer it: remember that, so a retry does not pay to ask again.
+      state.route = { ...route, route: "research" };
+      await saveState(message, state);
+    }
     if (route.route === "content" && route.content) return await contentReply(actor, message, session, route.content, state, now);
     return await researchReply(actor, message, session, route.research_question, state, ctx, now);
   } catch (err) {
@@ -345,19 +358,35 @@ async function contentReply(
   const replyId = await reply(message, "content", DRAFT_KIND_LABEL[spec.kind], { draft_id: draftId }, "pending", now);
 
   // The draft may already be finished (the content job can run before this reply exists).
-  const draft = unwrap(await svc().from("content_drafts").select("status, title").eq("id", draftId).eq("user_id", message.user_id).maybeSingle(), "check draft");
-  if (draft && draft.status !== "pending") {
-    const failed = draft.status === "failed";
-    unwrap(
-      await svc()
-        .from("research_messages")
-        .update({ status: failed ? "failed" : "complete", content: failed ? "We couldn't write these drafts just now. Please try again in a moment." : draft.title })
-        .eq("id", replyId)
-        .eq("user_id", message.user_id)
-        .select("id"),
-      "settle draft reply",
-    );
-    await setStatus(message, "complete");
-  }
+  if (await settleContentReply(message, replyId, draftId)) await setStatus(message, "complete");
   return { route: "content" };
+}
+
+/**
+ * Close a pending "content" reply whose draft is no longer being written (finished, failed or
+ * deleted). False while the draft is still pending: the content job closes the reply then.
+ */
+async function settleContentReply(message: MessageRow, replyId: string, draftId: string): Promise<boolean> {
+  const draft = isUuid(draftId)
+    ? unwrap(await svc().from("content_drafts").select("status, title, content").eq("id", draftId).eq("user_id", message.user_id).maybeSingle(), "check draft")
+    : null;
+  if (draft && draft.status === "pending") return false;
+  let text = DRAFT_GONE_REPLY;
+  if (draft?.status === "ready") text = draft.title;
+  else if (draft) {
+    // The content job's own customer-safe note says why (too close to the posts, research gone…).
+    const note = draft.content && typeof draft.content === "object" && !Array.isArray(draft.content) ? draft.content["note"] : null;
+    text = typeof note === "string" && note.trim() ? note : DRAFT_FAILED_REPLY;
+  }
+  unwrap(
+    await svc()
+      .from("research_messages")
+      .update({ status: draft?.status === "ready" ? "complete" : "failed", content: text })
+      .eq("id", replyId)
+      .eq("user_id", message.user_id)
+      .eq("status", "pending")
+      .select("id"),
+    "settle draft reply",
+  );
+  return true;
 }

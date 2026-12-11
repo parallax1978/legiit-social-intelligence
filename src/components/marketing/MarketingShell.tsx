@@ -2,7 +2,7 @@ import { cookies } from "next/headers";
 import { Suspense, type ReactNode } from "react";
 import { MarketingFooter, MarketingHeader } from "@/components/shell/Frames";
 import { isSessionCookieName } from "@/lib/auth/session-cookie";
-import { cn } from "@/lib/ui/cn";
+import { cn } from "./cn";
 
 /**
  * The frame of every public page: the quiet marketing header, the page, the footer (which carries
@@ -23,9 +23,19 @@ export function MarketingShell({ children }: { children: ReactNode }) {
       >
         Skip to content
       </a>
-      <Suspense fallback={<MarketingHeader />}>
-        <SessionAwareHeader />
-      </Suspense>
+      {/*
+        Two stopgaps for the shared header, both reported to its owners:
+        - On the narrowest phones its three controls do not fit beside the logo and the page scrolls
+          sideways, so its "Sign in" link is hidden below 420px. "Create free account" leads to the
+          sign-up page, which links to sign in.
+        - The shared `cn` drops `text-white` from small primary buttons (it reads `text-small` as a
+          colour), leaving dark text on the brand gradient in the light theme. Restore white here.
+      */}
+      <div className="contents max-[419px]:[&_header_a[href='/login']]:hidden [&_header_a.bg-brand-gradient]:text-white">
+        <Suspense fallback={<MarketingHeader />}>
+          <SessionAwareHeader />
+        </Suspense>
+      </div>
       <main id="main" tabIndex={-1} className="flex flex-1 flex-col outline-none">
         {children}
       </main>
@@ -40,11 +50,11 @@ async function SessionAwareHeader() {
   return <MarketingHeader signedIn={maybeSignedIn} />;
 }
 
-/** A centred band of the page width with the standard gutters. */
+/** A full-width band (its borders run edge to edge) holding content of the page width with the standard gutters. */
 export function Band({ children, className, id, labelledBy }: { children: ReactNode; className?: string; id?: string; labelledBy?: string }) {
   return (
-    <section id={id} aria-labelledby={labelledBy} className={cn("page-x mx-auto w-full max-w-page", className)}>
-      {children}
+    <section id={id} aria-labelledby={labelledBy} className={cn("w-full", className)}>
+      <div className="page-x mx-auto w-full max-w-page">{children}</div>
     </section>
   );
 }

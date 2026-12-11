@@ -40,10 +40,14 @@ export function CreatorHeader({
         <div className="min-w-0">
           <h1 className="text-title text-fg [overflow-wrap:anywhere]">{displayName ?? `@${handle}`}</h1>
           <p className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-muted">
-            <span>@{handle}</span>
-            <span aria-hidden="true" className="text-subtle">
-              ·
-            </span>
+            {displayName ? (
+              <>
+                <span>@{handle}</span>
+                <span aria-hidden="true" className="text-subtle">
+                  ·
+                </span>
+              </>
+            ) : null}
             <span>
               {followers !== null ? (
                 <>
@@ -198,7 +202,7 @@ export function CreatorHistory({ history }: { history: CreatorHistoryView }) {
 
       {reports.length > 0 ? (
         <div className="overflow-x-auto rounded-lg border border-line">
-          <table className="w-full min-w-[40rem] text-left text-[0.9375rem]">
+          <table className="w-full min-w-[40rem] whitespace-nowrap text-left text-[0.9375rem]">
             <caption className="sr-only">Your reports on @{history.handle}, newest first</caption>
             <thead className="bg-sunken text-small text-muted">
               <tr>
@@ -299,7 +303,7 @@ export function SignUpPrompt({ handle }: { handle: string }) {
       <div>
         <p className="text-item text-fg">See the full report on @{handle}</p>
         <p className="mt-1 max-w-xl text-muted">
-          How the grade is made up, what the best posts have in common, and how the account changes over time. Free account, no card.
+          How the grade is made up, what the best posts have in common, and how the account changes over time. The account is free.
         </p>
       </div>
       <div className="flex shrink-0 gap-2">

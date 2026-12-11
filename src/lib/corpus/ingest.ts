@@ -1,7 +1,7 @@
 import "server-only";
 import { FatalError, describeError } from "@/lib/errors";
 import { logEvent } from "@/lib/events";
-import { normalizeHandle } from "@/lib/intel/snowflake";
+import { canonicalPostUrl, normalizeHandle } from "@/lib/intel/snowflake";
 import { cleanCount, cleanText, responseTrust, validateCandidates, type Rejection, type ValidatedPost } from "@/lib/intel/validate";
 import type { Policy } from "@/lib/settings/policy";
 import { svc, unwrap } from "@/lib/supabase/service";
@@ -381,7 +381,7 @@ export async function ingestOutcome(input: IngestInput): Promise<IngestResult> {
 
   // What the library already holds for these accounts and posts.
   const handleKeys = [...new Set([...accepted.map((p) => p.handle.toLowerCase()), ...(profile ? [profile.handle.toLowerCase()] : [])])];
-  const [creatorRows, postRows] = await Promise.all([
+  const [creatorRows, postRows, removedRows] = await Promise.all([
     mapChunks(handleKeys, IN_CHUNK, async (part): Promise<ExistingCreator[]> =>
       unwrap(
         await db.from("creators").select("id, handle, handle_lower, status, followers_observed_at, profile_observed_at").eq("platform", "x").in("handle_lower", part),
@@ -401,7 +401,15 @@ export async function ingestOutcome(input: IngestInput): Promise<IngestResult> {
           "load posts",
         ) ?? [],
     ),
+    // Posts taken down on request before they were ever stored: the request holds the canonical address.
+    mapChunks(
+      accepted.map((p) => canonicalPostUrl(null, p.platformPostId)),
+      IN_CHUNK,
+      async (part): Promise<Array<{ reference: string }>> =>
+        unwrap(await db.from("removal_requests").select("reference").eq("kind", "post").eq("status", "done").in("reference", part), "load removed posts") ?? [],
+    ),
   ]);
+  const removedOnRequest = new Set(removedRows.map((r) => r.reference));
   const knownCreators = new Map<string, ExistingCreator>();
   for (const row of creatorRows) knownCreators.set(row.handle_lower ?? row.handle.toLowerCase(), row);
   const knownPosts = new Map<string, ExistingPost>();
@@ -412,7 +420,7 @@ export async function ingestOutcome(input: IngestInput): Promise<IngestResult> {
   accepted = accepted.filter((p) => !BLOCKED_STATUSES.has(knownCreators.get(p.handle.toLowerCase())?.status ?? ""));
   bump(rejections, "blocked_creator", beforeBlocks - accepted.length);
   const beforePostBlocks = accepted.length;
-  accepted = accepted.filter((p) => !BLOCKED_STATUSES.has(knownPosts.get(p.platformPostId)?.status ?? ""));
+  accepted = accepted.filter((p) => !BLOCKED_STATUSES.has(knownPosts.get(p.platformPostId)?.status ?? "") && !removedOnRequest.has(canonicalPostUrl(null, p.platformPostId)));
   bump(rejections, "blocked_post", beforePostBlocks - accepted.length);
   if (profile && BLOCKED_STATUSES.has(knownCreators.get(profile.handle.toLowerCase())?.status ?? "")) profile = null;
 

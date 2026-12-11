@@ -13,7 +13,7 @@
  */
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type BrowserContext, type Page } from "@playwright/test";
 
 /* ------------------------------------------------------------------------------------------------
  * Local account helpers (local Supabase only)
@@ -89,18 +89,26 @@ const PASSWORD = "Plain-Test-Password-42";
 let email = "";
 let userId = "";
 let seoId: string | null = null;
+// One signed-in browser for the whole run (signing in again for every test would meet the
+// sign-in limits). Built with the project's device settings.
+let context: BrowserContext;
+let page: Page;
 
-test.beforeAll(async () => {
+test.beforeAll(async ({ browser }, testInfo) => {
   email = `today-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}@example.test`;
   userId = await createAccount(email, PASSWORD);
   seoId = await seoTopicId();
+  const { viewport, userAgent, deviceScaleFactor, isMobile, hasTouch, baseURL } = testInfo.project.use;
+  context = await browser.newContext({ viewport, userAgent, deviceScaleFactor, isMobile, hasTouch, baseURL });
+  page = await context.newPage();
 });
 
 test.afterAll(async () => {
+  await context?.close();
   if (userId) await deleteAccount(userId);
 });
 
-async function signIn(page: Page): Promise<void> {
+async function signIn(): Promise<void> {
   await page.goto("/login");
   await page.locator("#signin-email").fill(email);
   await page.locator("#signin-password").fill(PASSWORD);
@@ -113,21 +121,21 @@ async function profileStatus(): Promise<string | null> {
   return found[0]?.onboarding_status ?? null;
 }
 
-test("signed-out visitors are sent to sign in and come back afterwards", async ({ page, request }) => {
-  await page.goto("/welcome");
-  await expect(page).toHaveURL(/\/login\?next=%2Fwelcome$/);
-  await page.goto("/today/drafts/00000000-0000-4000-8000-000000000000");
-  await expect(page).toHaveURL(/\/login\?next=%2Ftoday%2Fdrafts%2F00000000-0000-4000-8000-000000000000$/);
-  await page.goto("/today");
-  await expect(page).toHaveURL(/\/login$/); // /today is where sign-in lands anyway
+test("signed-out visitors are sent to sign in and come back afterwards", async ({ page: visitor, request }) => {
+  await visitor.goto("/welcome");
+  await expect(visitor).toHaveURL(/\/login\?next=%2Fwelcome$/);
+  await visitor.goto("/today/drafts/00000000-0000-4000-8000-000000000000");
+  await expect(visitor).toHaveURL(/\/login\?next=%2Ftoday%2Fdrafts%2F00000000-0000-4000-8000-000000000000$/);
+  await visitor.goto("/today");
+  await expect(visitor).toHaveURL(/\/login$/); // /today is where sign-in lands anyway
 
   const progress = await request.get("/api/app/today/progress");
   expect(progress.status()).toBe(401);
   expect(progress.headers()["cache-control"]).toContain("no-store");
 });
 
-test("welcome: one question, examples, validation and Skip for now", async ({ page }) => {
-  await signIn(page);
+test("welcome: one question, examples, validation and Skip for now", async () => {
+  await signIn();
   // A new account has not been through onboarding yet: signing in opens the welcome page.
   await expect(page).toHaveURL(/\/welcome$/);
   await expect(page.getByRole("heading", { level: 1, name: "What do you create, and for whom?" })).toBeVisible();
@@ -150,8 +158,8 @@ test("welcome: one question, examples, validation and Skip for now", async ({ pa
   await expect.poll(profileStatus).toBe("skipped");
 });
 
-test("dashboard without topics: popular findings, labelled, with an invitation to set up", async ({ page }) => {
-  await signIn(page);
+test("dashboard without topics: popular findings, labelled, with an invitation to set up", async () => {
+  await page.goto("/today");
   await expect(page).toHaveURL(/\/today$/);
   await expect(page.getByRole("heading", { level: 1 })).toHaveText(/standing out on X right now/);
   await expect(page.getByText("Make this page about what you create")).toBeVisible();
@@ -165,11 +173,17 @@ test("dashboard without topics: popular findings, labelled, with an invitation t
   await page.getByRole("button", { name: "Add topic" }).click();
   await expect(page.locator("#add-topic-error")).toContainText("describe a subject instead");
   await expect(page.locator("#add-topic")).toHaveValue("@someone");
+
+  // Ask anything: a question the research service refuses is explained, and kept in the box.
+  // (Only blank text is sent here, so no research is started.)
+  await page.locator("#ask-question").fill("   ");
+  await page.getByRole("button", { name: "Start research" }).click();
+  await expect(page.locator("#ask-question-error")).toContainText("Please ask a question between 3 and 2,000 characters long.");
+  expect(await rows(`research_sessions?select=id&user_id=eq.${userId}`)).toHaveLength(0);
 });
 
-test("dashboard with a topic: findings with evidence, save, hide and undo, seen", async ({ page }) => {
+test("dashboard with a topic: findings with evidence, save, hide and undo, seen", async () => {
   test.skip(!seoId, "the seeded SEO topic is not in the local database");
-  await signIn(page);
   await page.goto("/today");
 
   await page.getByRole("button", { name: "Follow SEO" }).click();
@@ -233,9 +247,8 @@ test("dashboard with a topic: findings with evidence, save, hide and undo, seen"
   expect(body.topics.map((t) => t.id)).toEqual([seoId]);
 });
 
-test("Draft this starts a draft and opens it", async ({ page }) => {
+test("Draft this starts a draft and opens it", async () => {
   test.skip(!seoId, "the seeded SEO topic is not in the local database");
-  await signIn(page);
   await page.goto("/today");
   const draft = page.getByRole("button", { name: "Draft this" }).first();
   await draft.scrollIntoViewIfNeeded();
@@ -252,19 +265,22 @@ test("Draft this starts a draft and opens it", async ({ page }) => {
   await expect(page.getByRole("heading", { name: "We couldn't find that draft" })).toBeVisible();
 });
 
-test("topics: remove the last topic and the dashboard invites set-up again", async ({ page }) => {
+test("topics: remove the last topic and the dashboard invites set-up again", async () => {
   test.skip(!seoId, "the seeded SEO topic is not in the local database");
-  await signIn(page);
   await page.goto("/today");
   await page.getByRole("button", { name: "Stop following SEO" }).click();
   await expect(page.getByText("You don't follow any topics yet.")).toBeVisible();
   expect(await rows(`user_topics?select=topic_id&user_id=eq.${userId}`)).toHaveLength(0);
 });
 
-test("the frame: navigation, account menu, no operator link for customers", async ({ page }) => {
-  await signIn(page);
+test("the frame: navigation, account menu, no operator link for customers", async () => {
   await page.goto("/today");
   const nav = page.getByRole("navigation", { name: "Main" }).filter({ visible: true }).first();
   await expect(nav.getByRole("link", { name: "Today" })).toHaveAttribute("aria-current", "page");
-  await expect(page.getByRole("link", { name: /Operator console/ })).toHaveCount(0);
+  await page.getByRole("button", { name: "Account menu" }).click();
+  await expect(page.getByRole("menuitem", { name: "Sign out" })).toBeVisible();
+  await expect(page.getByText(email)).toBeVisible();
+  await expect(page.getByRole("menuitem", { name: "Settings" })).toBeVisible();
+  await expect(page.getByRole("menuitem", { name: /Operator console/ })).toHaveCount(0);
+  await page.keyboard.press("Escape");
 });

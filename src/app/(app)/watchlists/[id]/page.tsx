@@ -70,7 +70,9 @@ async function Watchlist({ params }: { params: Params }) {
           <div className="min-w-0">
             <h1 className="text-title text-fg [overflow-wrap:anywhere]">{list.name}</h1>
             <p className="mt-2 text-muted">
-              {list.items.length === 0 ? "Nothing on this watchlist yet." : [count(creators.length, "creator"), count(topics.length, "topic")].join(" · ")}
+              {list.items.length === 0
+                ? "Nothing on this watchlist yet."
+                : [creators.length > 0 ? count(creators.length, "creator") : null, topics.length > 0 ? count(topics.length, "topic") : null].filter(Boolean).join(" · ")}
             </p>
           </div>
           <div className="flex flex-wrap items-start gap-2">
@@ -80,12 +82,12 @@ async function Watchlist({ params }: { params: Params }) {
         </div>
       </header>
 
-      <div className="grid gap-12 lg:grid-cols-[minmax(0,1fr)_22rem]">
+      <div className="grid grid-cols-1 gap-12 lg:grid-cols-[minmax(0,1fr)_22rem]">
         <div className="flex min-w-0 flex-col gap-12">
           <Activity list={list} since={since} />
         </div>
 
-        <aside aria-label="On this watchlist" className="flex flex-col gap-8">
+        <aside aria-label="On this watchlist" className="flex min-w-0 flex-col gap-8">
           <section aria-labelledby="watched-creators" className="flex flex-col gap-4">
             <h2 id="watched-creators" className="text-item text-fg">
               Creators
@@ -295,7 +297,7 @@ function WatchlistSkeleton() {
         <Skeleton className="mt-4 h-8 w-64 max-w-full" />
         <Skeleton className="mt-3 h-4 w-40" />
       </div>
-      <div className="grid gap-12 lg:grid-cols-[minmax(0,1fr)_22rem]">
+      <div className="grid grid-cols-1 gap-12 lg:grid-cols-[minmax(0,1fr)_22rem]">
         <div className="flex flex-col gap-4">
           <Skeleton className="h-14" />
           <Skeleton className="h-40" />

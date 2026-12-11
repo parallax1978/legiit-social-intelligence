@@ -8,7 +8,7 @@ import { isProvenExample } from "@/lib/intel/qualify";
 import { canonicalPostUrl, isValidPostId, normalizeHandle, parsePostUrl } from "@/lib/intel/snowflake";
 import { CLASSIFICATION_LABEL } from "@/lib/intel/types";
 import type { RawPostCandidate } from "@/lib/intel/validate";
-import { takeLimit } from "@/lib/limits";
+import { buckets, takeLimit } from "@/lib/limits";
 import { ResearchError } from "@/lib/research/errors";
 import { buildEvidenceItems, toEvidenceItems, type AssessedPost, type EvidenceRow } from "@/lib/research/evidence";
 import type { EvidenceItem } from "@/lib/research/types";
@@ -35,7 +35,7 @@ const BLOCKED: ReadonlySet<string> = new Set(["removed", "quarantined"]);
 
 /** The per-customer daily counter of posts read for saving. */
 export function saveReadBucket(userId: string): string {
-  return `save-read:user:${userId}`;
+  return buckets.saveRead(userId);
 }
 
 /** Who caused a provider call, by where the save came from. */

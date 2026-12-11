@@ -7,6 +7,7 @@ import { cn } from "@/lib/ui/cn";
 import { ClassLabel } from "./ClassLabel";
 import { HowWeKnow } from "./HowWeKnow";
 import { MetricRow } from "./MetricRow";
+import { evidenceAnchor } from "./Prose";
 
 /**
  * One post as evidence: who wrote it, exactly what it says, what was measured and when,
@@ -20,6 +21,7 @@ export function PostEvidence({
   actions,
   showAlias = false,
   className,
+  scope,
 }: {
   item: EvidenceItem;
   variant?: "full" | "compact";
@@ -28,12 +30,14 @@ export function PostEvidence({
   /** Show the short reference (P3) used in report text. */
   showAlias?: boolean;
   className?: string;
+  /** Same as the `scope` given to Prose / EvidenceRefs for the text that cites this post. */
+  scope?: string;
 }) {
   const compactView = variant === "compact";
   const note = classNote(item);
   return (
     <article
-      id={showAlias ? `evidence-${item.alias}` : undefined}
+      id={showAlias ? evidenceAnchor(item.alias, scope) : undefined}
       className={cn(
         "rounded-lg border border-line bg-surface target:border-accent target:shadow-[var(--focus-ring)]",
         compactView ? "p-4" : "p-5 sm:p-6",

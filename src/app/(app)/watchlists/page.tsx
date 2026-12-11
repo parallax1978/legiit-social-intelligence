@@ -33,7 +33,7 @@ async function Lists() {
   const lists = await listWatchlists(actor);
   const canCreate = lists.length < WATCHLIST_LIMITS.maxLists;
   return (
-    <div className="grid gap-10 lg:grid-cols-[minmax(0,1fr)_22rem]">
+    <div className="grid grid-cols-1 gap-10 lg:grid-cols-[minmax(0,1fr)_22rem]">
       <section aria-labelledby="your-lists" className="flex min-w-0 flex-col gap-4">
         <h2 id="your-lists" className="sr-only">
           Your watchlists
@@ -85,7 +85,7 @@ async function Lists() {
 
 function ListsSkeleton() {
   return (
-    <div aria-busy="true" className="grid gap-10 lg:grid-cols-[minmax(0,1fr)_22rem]">
+    <div aria-busy="true" className="grid grid-cols-1 gap-10 lg:grid-cols-[minmax(0,1fr)_22rem]">
       <div className="flex flex-col gap-1 rounded-lg border border-line p-2">
         {Array.from({ length: 3 }, (_, i) => (
           <div key={i} className="px-3 py-3">

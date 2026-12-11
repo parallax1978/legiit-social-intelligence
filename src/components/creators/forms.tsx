@@ -50,7 +50,7 @@ export function CreatorLookupForm({ defaultHandle = "" }: { defaultHandle?: stri
             aria-invalid={state.fieldErrors?.handle ? true : undefined}
             aria-describedby={state.fieldErrors?.handle ? `${inputId}-error` : `${inputId}-hint`}
           />
-          <SubmitButton variant="primary" size="lg" className="sm:w-auto">
+          <SubmitButton variant="primary" size="lg" className="h-11 sm:w-auto">
             Get report
           </SubmitButton>
         </div>
@@ -94,7 +94,7 @@ export function WatchCreatorForm({ handle, lists, canCreate }: { handle: string;
       <input type="hidden" name="handle" value={handle} />
       {lists.length > 0 ? (
         <Field label="Watchlist" htmlFor={`${id}-list`}>
-          <Select id={`${id}-list`} name="watchlist" value={choice} onChange={(e) => setChoice(e.target.value)}>
+          <Select id={`${id}-list`} name="watchlist" value={choice} onChange={(e) => setChoice(e.target.value)} className="min-w-0">
             {lists.map((l) => (
               <option key={l.id} value={l.id}>
                 {l.name}
@@ -153,7 +153,7 @@ export function JoinRankings({ defaultHandle = "" }: { defaultHandle?: string })
         </p>
         <FormMessage state={start.status === "error" ? start : IDLE_FORM_STATE} />
         <Field label="Your X account" htmlFor={inputId} hint="The account must be yours: you will add a short code to its bio." error={start.fieldErrors?.handle}>
-          <div className="flex flex-col gap-3 sm:flex-row">
+          <div className="flex flex-col gap-3">
             <Input
               id={inputId}
               name="handle"
@@ -167,25 +167,23 @@ export function JoinRankings({ defaultHandle = "" }: { defaultHandle?: string })
               aria-invalid={start.fieldErrors?.handle ? true : undefined}
               aria-describedby={start.fieldErrors?.handle ? `${inputId}-error` : `${inputId}-hint`}
             />
-            <SubmitButton variant={code ? "secondary" : "primary"}>{code ? "Get the code again" : "Get my code"}</SubmitButton>
+            <div>
+              <SubmitButton variant={code ? "secondary" : "primary"}>{code ? "Get the code again" : "Get my code"}</SubmitButton>
+            </div>
           </div>
         </Field>
       </form>
 
       {code && handle ? (
-        <div className="flex flex-col gap-4 rounded-lg border border-line bg-surface p-5 sm:p-6">
+        <div className="flex flex-col gap-4 border-t border-line pt-6">
           <p className="text-item text-fg">
             <span className="mr-2 text-subtle">2.</span>Add this code to the bio of @{handle}
           </p>
           <div className="flex flex-wrap items-center gap-3">
-            <code className="nums rounded-md border border-line-strong bg-sunken px-3 py-2 text-[1.0625rem] font-semibold tracking-wide text-fg">{code}</code>
+            <code className="rounded-md border border-line-strong bg-sunken px-3 py-2 font-mono text-[1.0625rem] font-semibold tracking-wide text-fg">{code}</code>
             <CopyButton value={code} label="Copy code" />
           </div>
-          {instructions ? <p className="max-w-2xl text-muted">{instructions}</p> : null}
-          <p className="text-small text-subtle">
-            Listing shows only that someone with access to the bio added the code when we looked. It doesn&apos;t say anything else about who runs
-            the account.
-          </p>
+          {instructions ? <p className="text-small text-muted">{instructions}</p> : null}
           <form action={checkAction} className="flex flex-col items-start gap-3">
             <input type="hidden" name="handle" value={handle} />
             <p className="text-item text-fg">

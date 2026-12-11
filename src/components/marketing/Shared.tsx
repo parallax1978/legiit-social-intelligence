@@ -8,7 +8,7 @@ import { compact, dateUTC, plural } from "@/lib/format";
 import type { EvidenceItem } from "@/lib/research/types";
 import { DRAFT_KIND_LABEL, DRAFT_PLATFORM_LABEL } from "@/lib/research/types";
 import type { CreatorReportSnapshot, DraftSnapshot, ResearchSnapshot, SharedReport, SharedView } from "@/lib/share";
-import { cn } from "@/lib/ui/cn";
+import { cn } from "./cn";
 import { Interpretation } from "./Findings";
 
 /**
@@ -86,7 +86,7 @@ export function SharedBanner() {
       <p className="min-w-0 max-w-xl text-[0.9375rem] text-fg">
         Made with Legiit Intelligence: research on what is genuinely working on social media, with the posts behind every claim.
       </p>
-      <ButtonLink href="/signup" variant="primary" size="sm">
+      <ButtonLink href="/signup" variant="primary" size="md">
         Create your free account
       </ButtonLink>
     </aside>

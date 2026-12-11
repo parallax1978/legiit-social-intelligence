@@ -8,7 +8,7 @@ import { Button } from "@/components/ui/Button";
 import { Field, Input, Textarea } from "@/components/ui/Field";
 import { SubmitButton } from "@/components/ui/SubmitButton";
 import { IDLE_FORM_STATE, type FormState } from "@/lib/auth/form-state";
-import { cn } from "@/lib/ui/cn";
+import { cn } from "./cn";
 
 type Kind = "post" | "creator";
 

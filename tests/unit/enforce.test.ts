@@ -444,6 +444,26 @@ describe("fallback after enforcement", () => {
     expect(report.evidence).toHaveLength(3);
   });
 
+  it("decides after the figure check: items that lost their title to it leave nothing cited, so the answer comes from the evidence", () => {
+    const evidence = [ev("P1", { handle: "alpha" }), ev("P2", { handle: "beta" })];
+    const ctx = ctxFor(evidence);
+    const out = enforceReport(
+      draft({
+        answer: "Lead with the lesson [P1].",
+        key_findings: [{ title: "Lessons first lift replies 73%", detail: "Led with the lesson [P1].", evidence: ["P1"] }],
+        creators: [],
+      }),
+      ctx,
+    );
+    expect(out.body.key_findings).toHaveLength(1);
+    const { report, usedFallback } = finalizeReport(out.body, { ctx, question: "What works in technical SEO?", brief, window: { from: "2026-11-10", to: "2026-12-10" } });
+    expect(usedFallback).toBe(true);
+    expect(ReportSchema.safeParse(report).success).toBe(true);
+    expect(customerText(report)).not.toContain("73%");
+    expect(report.key_findings.some((k) => k.evidence.length > 0)).toBe(true);
+    expect(report.answer).toContain("[P1] @alpha (Breakout)");
+  });
+
   it("keeps the writer's report when it cites evidence", () => {
     const evidence = [ev("P1")];
     const ctx = ctxFor(evidence);

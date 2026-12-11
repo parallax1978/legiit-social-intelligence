@@ -1,5 +1,5 @@
 import { Tag } from "@/components/ui/Basics";
-import { cn } from "@/lib/ui/cn";
+import { cn } from "./cn";
 
 /**
  * The platforms Legiit Intelligence reads. X is the only live one; the others are shown as
@@ -12,12 +12,12 @@ export const PLATFORMS: readonly PlatformEntry[] = [
     key: "x",
     name: "X",
     live: true,
-    note: "Live. We search public posts on X, measure them and compare each one with its creator's usual results.",
+    note: "We search public posts on X, measure them and compare each one with its creator's usual results.",
   },
-  { key: "instagram", name: "Instagram", live: false, note: "In development. We do not read Instagram yet." },
-  { key: "tiktok", name: "TikTok", live: false, note: "In development. We do not read TikTok yet." },
-  { key: "youtube", name: "YouTube", live: false, note: "In development. We do not read YouTube yet." },
-  { key: "facebook", name: "Facebook", live: false, note: "In development. We do not read Facebook yet." },
+  { key: "instagram", name: "Instagram", live: false, note: "We do not read Instagram yet." },
+  { key: "tiktok", name: "TikTok", live: false, note: "We do not read TikTok yet." },
+  { key: "youtube", name: "YouTube", live: false, note: "We do not read YouTube yet." },
+  { key: "facebook", name: "Facebook", live: false, note: "We do not read Facebook yet." },
 ];
 
 export function PlatformStatus({ live, className }: { live: boolean; className?: string }) {

@@ -35,7 +35,7 @@ export function TopicRail({
 }) {
   const full = topics.length >= maxTopics;
   return (
-    <section aria-labelledby="topics-heading" className={cn("rounded-lg border border-line bg-surface p-5", className)}>
+    <section id="your-topics" aria-labelledby="topics-heading" className={cn("scroll-mt-24 rounded-lg border border-line bg-surface p-5", className)}>
       <div className="flex items-baseline justify-between gap-3">
         <h2 id="topics-heading" className="text-item text-fg">
           Your topics

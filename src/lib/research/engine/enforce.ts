@@ -654,25 +654,28 @@ export type FinalizeInput = {
  */
 export function finalizeReport(body: ReportBody, input: FinalizeInput): { report: Report; usedFallback: boolean } {
   const { ctx } = input;
-  let current = body;
+  const fromEvidence = () => summaryFromEvidence({ question: input.question, brief: input.brief, mode: ctx.mode, evidence: ctx.evidence, investigatedAlias: ctx.investigatedAlias });
+  // Unsupported figures are removed first: what is left decides whether the writer's report can stand
+  // (an item that lost its title to the figure check no longer cites anything).
+  let current = stripUnsupportedFigures(body, ctx.support);
   const usedFallback = !current.answer.trim() || !citesEvidence(current);
   if (usedFallback) {
-    const parts = summaryFromEvidence({ question: input.question, brief: input.brief, mode: ctx.mode, evidence: ctx.evidence, investigatedAlias: ctx.investigatedAlias });
-    current = {
-      ...current,
-      headline: parts.headline,
-      answer: parts.answer,
-      key_findings: current.key_findings.length > 0 && citesEvidence(current) ? current.key_findings : parts.key_findings,
-      creators: current.creators.length > 0 ? current.creators : parts.creators,
-    };
+    const parts = fromEvidence();
+    current = stripUnsupportedFigures(
+      {
+        ...current,
+        headline: parts.headline,
+        answer: parts.answer,
+        key_findings: current.key_findings.length > 0 && citesEvidence(current) ? current.key_findings : parts.key_findings,
+        creators: current.creators.length > 0 ? current.creators : parts.creators,
+      },
+      ctx.support,
+    );
   } else if (!current.headline.trim()) {
-    current = { ...current, headline: summaryFromEvidence({ question: input.question, brief: input.brief, mode: ctx.mode, evidence: ctx.evidence, investigatedAlias: ctx.investigatedAlias }).headline };
+    current = { ...current, headline: removeUnsupported(fromEvidence().headline, ctx.support).text.trim() };
   }
-  current = stripUnsupportedFigures(current, ctx.support);
   if (!current.headline.trim()) current = { ...current, headline: clip(`What we found on ${input.brief?.topic.name ?? "your question"}`, 160) };
-  if (!current.answer.trim()) {
-    current = { ...current, answer: summaryFromEvidence({ question: input.question, brief: input.brief, mode: ctx.mode, evidence: ctx.evidence, investigatedAlias: ctx.investigatedAlias }).answer };
-  }
+  if (!current.answer.trim()) current = { ...current, answer: fromEvidence().answer };
   const report = ReportSchema.parse({
     version: 1,
     ...current,

@@ -503,12 +503,19 @@ export async function cancelRun(actor: Actor, runId: string, opts: { now?: Date 
   const cancelled = await cancelRunRow(run.id);
   await cancelJobsForRun(run.id);
   if (!cancelled) return false;
-  if (run.phase === "planning") await refundResearchAllowance(run, now);
+  // The phase was read before cancelling: a search that started in between means it did search.
+  if (run.phase === "planning" && !(await searchStarted(run.id))) await refundResearchAllowance(run, now);
   unwrap(
     await svc().from("research_messages").update({ status: "complete" }).eq("run_id", run.id).eq("user_id", actor.userId).eq("role", "user").eq("status", "pending").select("id"),
     "close cancelled question",
   );
   return true;
+}
+
+/** True once a search of this investigation has run or is running (the customer's own run, checked by the caller). */
+async function searchStarted(runId: string): Promise<boolean> {
+  const rows = unwrapRows(await svc().from("run_searches").select("id").eq("run_id", runId).in("status", ["running", "done", "failed"]).limit(1), "check searches");
+  return rows.length > 0;
 }
 
 export async function renameSession(actor: Actor, sessionId: string, title: string): Promise<void> {
@@ -539,7 +546,8 @@ export async function archiveSession(actor: Actor, sessionId: string, archived: 
  * removed. Drafts made from it are kept (they stand on their own). Shared library rows (posts,
  * creators, topics, findings) are untouched.
  */
-export async function deleteSession(actor: Actor, sessionId: string): Promise<void> {
+export async function deleteSession(actor: Actor, sessionId: string, opts: { now?: Date } = {}): Promise<void> {
+  const now = opts.now ?? new Date();
   const session = await ownSession(actor, sessionId);
   if (!session) throw new ResearchError("not_found", NOT_FOUND_SESSION);
   const runs = unwrapRows(
@@ -555,7 +563,7 @@ export async function deleteSession(actor: Actor, sessionId: string): Promise<vo
     "load pending messages",
   );
   if (pending.length > 0) {
-    const nowIso = new Date().toISOString();
+    const nowIso = now.toISOString();
     unwrap(
       await svc()
         .from("jobs")

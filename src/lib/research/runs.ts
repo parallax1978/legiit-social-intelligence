@@ -378,7 +378,7 @@ export async function cancelRunRow(runId: string): Promise<boolean> {
 }
 
 /** Live runs whose heartbeat is older than `staleBefore` (candidates for recovery). */
-export async function findStalledRuns(staleBefore: Date, limit = 50): Promise<Run[]> {
+export async function findStalledRuns(staleBefore: Date, limit = 50, offset = 0): Promise<Run[]> {
   const rows = unwrapRows(
     await svc()
       .from("research_runs")
@@ -386,7 +386,8 @@ export async function findStalledRuns(staleBefore: Date, limit = 50): Promise<Ru
       .in("status", ["queued", "running"])
       .or(`heartbeat_at.lt.${staleBefore.toISOString()},and(heartbeat_at.is.null,created_at.lt.${staleBefore.toISOString()})`)
       .order("created_at", { ascending: true })
-      .limit(limit),
+      .order("id", { ascending: true })
+      .range(offset, offset + limit - 1),
     "find stalled research runs",
   );
   return rows.map(mapRun);

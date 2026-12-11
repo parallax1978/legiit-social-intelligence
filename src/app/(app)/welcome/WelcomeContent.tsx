@@ -39,7 +39,7 @@ export async function WelcomeContent() {
   return (
     <main className="page-x mx-auto w-full max-w-reading flex-1 py-8 sm:py-12">
       <div className="flex items-center justify-between gap-4">
-        <Eyebrow>Welcome{profile?.display_name ? `, ${profile.display_name}` : ""}</Eyebrow>
+        <Eyebrow>Welcome</Eyebrow>
         <SkipForNow />
       </div>
 
@@ -57,7 +57,7 @@ export async function WelcomeContent() {
         <h2 id="pick-heading" className="text-section text-fg">
           Or pick topics to follow
         </h2>
-        <p className="mt-1 text-muted">We start researching a topic as soon as you follow it.</p>
+        <p className="mt-1 text-muted">Follow any of these and we keep them researched for you. You can add or remove topics on your dashboard.</p>
 
         {topics.length > 0 ? (
           <div className="mt-5 rounded-lg border border-line bg-surface p-5">

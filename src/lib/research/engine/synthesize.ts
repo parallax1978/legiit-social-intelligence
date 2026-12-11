@@ -221,21 +221,32 @@ export async function synthesizeRun(runId: string, ctx: JobContext, now: Date): 
   }
 
   if (draft.trends.length > 0 && run.topicId) ectx.priorTrend = priorTrendLookup(await recentTrendFindings(run.topicId, now));
-  let outcome = enforceReport(draft, ectx);
   let rewrite = false;
-  if (outcome.unsupported.length > 0 && hasTime(ctx, REWRITE_MS)) {
-    try {
-      const res = await writeReport(call, { ...input, caveats: [...caveats, describeUnsupported(outcome.unsupported)] });
-      await recordProgress(run.id, { costUsd: res.costUsd });
-      outcome = enforceReport(withoutRewriteInstruction(res.data), ectx);
-      rewrite = true;
-    } catch (err) {
-      // The first draft stands; its unsupported sentences are removed below.
-      const code = errorCode(err);
-      await logEvent("info", "research.synthesize", "The corrective rewrite of a report did not complete", { runId: run.id, code }, code);
+  let finalized: { report: Report; usedFallback: boolean };
+  try {
+    let outcome = enforceReport(draft, ectx);
+    if (outcome.unsupported.length > 0 && hasTime(ctx, REWRITE_MS)) {
+      try {
+        const res = await writeReport(call, { ...input, caveats: [...caveats, describeUnsupported(outcome.unsupported)] });
+        await recordProgress(run.id, { costUsd: res.costUsd });
+        outcome = enforceReport(withoutRewriteInstruction(res.data), ectx);
+        rewrite = true;
+      } catch (err) {
+        // The first draft stands; its unsupported sentences are removed below.
+        const code = errorCode(err);
+        await logEvent("info", "research.synthesize", "The corrective rewrite of a report did not complete", { runId: run.id, code }, code);
+      }
     }
+    finalized = finalizeReport(outcome.body, { ctx: ectx, question: run.question, brief: material.brief, window: window.range });
+  } catch (err) {
+    // A draft that cannot be made valid must not strand the run: the evidence is reported as is.
+    const code = errorCode(err);
+    await logEvent("warn", "research.synthesize", "The report was written from the evidence because the written analysis could not be made valid", { runId: run.id, code }, code);
+    const report = fallback([WRITING_INCOMPLETE]);
+    const closed = await finish(run, report, quality(report.limitations), "partial", now);
+    return { status: "partial", evidence: evidence.length, proven, writer: "writing_failed", rewrite, closed };
   }
-  const { report, usedFallback } = finalizeReport(outcome.body, { ctx: ectx, question: run.question, brief: material.brief, window: window.range });
+  const { report, usedFallback } = finalized;
   const closed = await finish(run, report, quality(report.limitations), status, now);
   return { status, evidence: evidence.length, proven, writer: usedFallback ? "evidence_summary" : "model", rewrite, closed };
 }

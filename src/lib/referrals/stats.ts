@@ -58,8 +58,8 @@ export type ReferralItem = {
 export type ReferralList = { items: ReferralItem[]; nextCursor: string | null };
 
 const COUNTED_STATUSES: ReferralStatus[] = ["verified", "active"];
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const TIMESTAMP = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}(?::?\d{2})?)$/;
+/** Deepest position the list can be paged to. */
+const MAX_REFERRAL_OFFSET = 100_000;
 const VISIT_PAGE = 1000;
 /** Days of visit rows read at most (about 27 years of daily rows). */
 const MAX_VISIT_ROWS = 10_000;
@@ -129,19 +129,25 @@ export async function getReferralStats(actor: Actor): Promise<ReferralStats> {
   };
 }
 
-const CursorSchema = z.object({ c: z.string().regex(TIMESTAMP), i: z.string().regex(UUID) });
+/**
+ * The list is paged by position, not by the last row's time and id: a cursor travels in the page
+ * address, and a timestamp there would tell the customer the exact moment someone signed up (the
+ * list itself shows only the day) and carry a row id. A referral that arrives (or an unconfirmed
+ * one that is withdrawn) between two page loads can make the next page repeat or miss one row.
+ */
+const CursorSchema = z.object({ o: z.number().int().min(1).max(MAX_REFERRAL_OFFSET) });
 
-function encodeCursor(createdAt: string, id: string): string {
-  return Buffer.from(JSON.stringify({ c: createdAt, i: id }), "utf8").toString("base64url");
+function encodeCursor(offset: number): string {
+  return Buffer.from(JSON.stringify({ o: offset }), "utf8").toString("base64url");
 }
 
-function decodeCursor(cursor: string | null | undefined): { c: string; i: string } | null {
-  if (typeof cursor !== "string" || cursor === "" || cursor.length > 300) return null;
+function decodeCursor(cursor: string | null | undefined): number {
+  if (typeof cursor !== "string" || cursor === "" || cursor.length > 100) return 0;
   try {
     const parsed = CursorSchema.safeParse(JSON.parse(Buffer.from(cursor, "base64url").toString("utf8")));
-    return parsed.success ? parsed.data : null;
+    return parsed.success ? parsed.data.o : 0;
   } catch {
-    return null;
+    return 0;
   }
 }
 
@@ -162,19 +168,22 @@ function dayOf(timestamp: string): string {
 export async function listReferrals(actor: Actor, opts: { limit?: number; cursor?: string | null } = {}): Promise<ReferralList> {
   const asked = typeof opts.limit === "number" && Number.isFinite(opts.limit) ? Math.floor(opts.limit) : 50;
   const limit = Math.min(Math.max(asked, 1), 100);
-  const after = decodeCursor(opts.cursor);
+  const offset = decodeCursor(opts.cursor);
   // Only columns a customer's own client may read (the referred account's id is not one of them).
-  let query = actor.db.from("referrals").select("id, status, created_at").eq("referrer_user_id", actor.userId);
-  // The cursor was validated above (timestamp and uuid shapes); the time is quoted for the filter syntax.
-  if (after) query = query.or(`created_at.lt."${after.c}",and(created_at.eq."${after.c}",id.lt.${after.i})`);
   const rows = unwrapRows(
-    await query.order("created_at", { ascending: false }).order("id", { ascending: false }).limit(limit + 1),
+    await actor.db
+      .from("referrals")
+      .select("status, created_at")
+      .eq("referrer_user_id", actor.userId)
+      .order("created_at", { ascending: false })
+      .order("id", { ascending: false })
+      .range(offset, offset + limit),
     "list referrals",
   );
   const page = rows.slice(0, limit);
-  const last = page[page.length - 1];
+  const next = offset + page.length;
   return {
     items: page.map((row) => ({ joinedAt: dayOf(row.created_at), status: toStatus(row.status) })),
-    nextCursor: rows.length > limit && last ? encodeCursor(last.created_at, last.id) : null,
+    nextCursor: rows.length > limit && next <= MAX_REFERRAL_OFFSET ? encodeCursor(next) : null,
   };
 }

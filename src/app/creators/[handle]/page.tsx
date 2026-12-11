@@ -165,14 +165,16 @@ async function CustomerView({ actor, handle, creator }: { actor: Actor; handle: 
         <IndependenceNote handle={shownHandle} />
       </div>
 
-      <div className="grid gap-10 lg:grid-cols-[minmax(0,1fr)_20rem] lg:gap-12">
+      <div className="grid grid-cols-1 gap-10 lg:grid-cols-[minmax(0,1fr)_20rem] lg:gap-12">
         <div className="flex min-w-0 flex-col gap-12">
           {inProgress ? (
             <section aria-labelledby="report-progress" className="rounded-lg border border-line bg-surface p-5 sm:p-6">
               <h2 id="report-progress" className="text-section text-fg">
                 Preparing your report on @{shownHandle}
               </h2>
-              <ReportProgress reportId={inProgress.id} handle={shownHandle} initial={{ status: inProgress.status, stage: inProgress.stage }} />
+              <div className="mt-5">
+                <ReportProgress reportId={inProgress.id} handle={shownHandle} initial={{ status: inProgress.status, stage: inProgress.stage }} />
+              </div>
               {report && shown ? (
                 <p className="mt-4 text-small text-muted">Below is your report from {dateUTC(shown.completedAt ?? shown.createdAt)} while the new one is prepared.</p>
               ) : null}
@@ -300,7 +302,7 @@ function CreatorPageSkeleton() {
           <SkeletonText lines={2} className="mt-4 max-w-2xl" />
         </div>
       </div>
-      <div className="grid gap-10 lg:grid-cols-[minmax(0,1fr)_20rem]">
+      <div className="grid grid-cols-1 gap-10 lg:grid-cols-[minmax(0,1fr)_20rem]">
         <div className="flex flex-col gap-8">
           <div className="flex items-center gap-5">
             <Skeleton className="size-20 rounded-lg" />

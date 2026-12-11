@@ -18,7 +18,7 @@ export function AskBox({ className }: { className?: string }) {
   const [state, formAction] = useActionState(askAction, IDLE_FORM);
   const error = state.status === "error" ? state.message : null;
   return (
-    <section aria-labelledby="ask-heading" className={cn("rounded-lg border border-line bg-surface p-5", className)}>
+    <section id="ask-anything" aria-labelledby="ask-heading" className={cn("scroll-mt-24 rounded-lg border border-line bg-surface p-5", className)}>
       <h2 id="ask-heading" className="text-item text-fg">
         Ask anything
       </h2>
