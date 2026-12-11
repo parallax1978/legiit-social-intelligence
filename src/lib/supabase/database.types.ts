@@ -941,6 +941,9 @@ isOneToOne: false
               "bucket": string,"cached_input_tokens": number,"calls": number,"cost_usd": number,"duplicate_posts": number,"estimated_cost_usd": number,"failed_calls": number,"failed_cost_usd": number,"input_tokens": number,"measured_cost_usd": number,"new_creators": number,"new_posts": number,"output_tokens": number,"posts_fetched": number,"reasoning_tokens": number,"search_calls": number,"users_fetched": number
             }[]
                            },
+"creator_report_add_cost":
+{ Args: { "p_cost": number,"p_id": string }; Returns: undefined
+                           },
 "enqueue_job":
 { Args: { "p_background"?: boolean,"p_dedupe_key"?: string,"p_kind": string,"p_lens"?: string,"p_max_attempts"?: number,"p_paid"?: boolean,"p_payload"?: Json,"p_priority"?: number,"p_run_at"?: string,"p_run_id"?: string,"p_user_id"?: string }; Returns: string
                            },
@@ -950,11 +953,17 @@ isOneToOne: false
 "fail_job":
 { Args: { "p_delay_seconds"?: number,"p_error": string,"p_id": string,"p_retry"?: boolean,"p_worker": string }; Returns: string
                            },
+"jsonb_add_numbers":
+{ Args: { "p_base": Json,"p_delta": Json }; Returns: Json
+                           },
 "new_referral_code":
 { Args: Record<PropertyKey, never>; Returns: string
                            },
 "peek_rate_limit":
 { Args: { "p_bucket": string,"p_window_seconds": number }; Returns: number
+                           },
+"progress_upsert":
+{ Args: { "p_progress": Json,"p_step": Json }; Returns: Json
                            },
 "queue_overview":
 { Args: Record<PropertyKey, never>; Returns: {
@@ -967,13 +976,22 @@ isOneToOne: false
 "refresh_post_metrics":
 { Args: { "p_post_ids": (string)[] }; Returns: undefined
                            },
+"run_update":
+{ Args: { "p_cost"?: number,"p_run": string,"p_stats_add"?: Json,"p_stats_set"?: Json,"p_step"?: Json }; Returns: boolean
+                           },
 "secure_new_objects":
 { Args: Record<PropertyKey, never>; Returns: undefined
+                           },
+"share_viewed":
+{ Args: { "p_token": string }; Returns: undefined
                            },
 "take_rate_limit":
 { Args: { "p_bucket": string,"p_cost"?: number,"p_limit": number,"p_window_seconds": number }; Returns: {
               "allowed": boolean,"remaining": number,"reset_at": string,"used": number
             }[]
+                           },
+"topic_bump":
+{ Args: { "p_demand"?: number,"p_research"?: number,"p_topic": string }; Returns: undefined
                            },
 "upsert_creators":
 { Args: { "p_items": Json }; Returns: {

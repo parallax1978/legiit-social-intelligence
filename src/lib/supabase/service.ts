@@ -34,6 +34,18 @@ export function unwrap<T>(result: { data: T; error: { message: string; code?: st
   return result.data;
 }
 
+/** `unwrap` for queries that return a list: an empty list instead of null. */
+export function unwrapRows<T>(result: { data: T[] | null; error: { message: string; code?: string; details?: string | null } | null }, what: string): T[] {
+  return unwrap(result, what) ?? [];
+}
+
+/** `unwrap` for queries that must return exactly one row (`.single()`, or an insert with `.select().single()`). */
+export function unwrapOne<T>(result: { data: T; error: { message: string; code?: string; details?: string | null } | null }, what: string): NonNullable<T> {
+  const data = unwrap(result, what);
+  if (data === null || data === undefined) throw new DbError(`${what}: no row returned`, null);
+  return data;
+}
+
 export class DbError extends Error {
   constructor(
     message: string,
