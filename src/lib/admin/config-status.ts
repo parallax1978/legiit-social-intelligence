@@ -12,7 +12,7 @@ type Known = { label: string; whenMissing: string; whenPresent: string; required
 const KNOWN: Record<string, Known> = {
   site_url: {
     label: "Public address (NEXT_PUBLIC_SITE_URL)",
-    whenMissing: "Links in emails and the worker wake-up fall back to the Vercel address of the deployment, which can be a preview address behind Vercel's protection.",
+    whenMissing: "Links in emails and the worker wake-up fall back to the Vercel address: the production domain on the production deployment, the deployment's own address on a preview.",
     whenPresent: "Used for links in emails and for waking the worker.",
     required: true,
   },
@@ -66,9 +66,9 @@ const KNOWN: Record<string, Known> = {
   },
   app_secret: {
     label: "Signing secret (APP_SECRET)",
-    whenMissing: "Unsubscribe links are signed with a value derived from the database service key, so rotating that key breaks old links.",
-    whenPresent: "Unsubscribe links have their own signing secret.",
-    required: false,
+    whenMissing: "On the production deployment, sign-up, sign-in, password emails and unsubscribe links are switched off until it is set.",
+    whenPresent: "Sign-in links, password emails and unsubscribe links are signed with their own secret.",
+    required: true,
   },
 };
 

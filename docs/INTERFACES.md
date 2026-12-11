@@ -5,7 +5,7 @@ as the web app (`src/lib/*`). They add no privileges of their own.
 
 ## 1. API keys
 
-- Created and revoked in the app (Developers page). Shown once; only a SHA-256 hash is stored.
+- Created and revoked in the app (Settings → Developer keys, /settings/developer-keys). Shown once; only a SHA-256 hash is stored.
 - Format: `li_<8 public chars>_<32 secret chars>`. The public part identifies the key in lists.
 - Scopes: `read`, `research`, `write`. A key created for the extension gets all three.
 - Sent as `Authorization: Bearer <key>`.
@@ -55,7 +55,7 @@ and schedules one measurement; the extension and API never submit numbers themse
 ## 3. MCP server (`/api/mcp`)
 
 Streamable HTTP transport, stateless, JSON responses. Authentication: the same API key as a Bearer
-token. Implementation and protocol details: `docs/notes/MCP_AND_EXTENSION_NOTES.md`.
+token. Implementation: `src/lib/mcp/` (protocol handling in `protocol.ts`, tool list in `definitions.ts`, tools in `tools.ts`).
 
 | Tool | Scope | What it does |
 |---|---|---|
@@ -88,7 +88,7 @@ Design constraints:
 - It sends only the post URL (or handle). It never reads or submits numbers from the page.
 - Minimal permissions: `storage`, `activeTab`, `contextMenus`, and host access only to the Legiit
   Intelligence site. No access to X page content beyond the tab's URL.
-- The customer connects it by creating an extension key on the Developers page and pasting it into
+- The customer connects it by creating an extension key in Settings → Developer keys (/settings/developer-keys) and pasting it into
   the extension's options. The key is kept in `chrome.storage.local`.
 - Distribution: loaded unpacked or from a zip the app serves. There is no store listing, and the
   product does not claim one.

@@ -67,11 +67,13 @@ export async function applyPreset(name: keyof typeof PRESETS, actorUserId: strin
   await store(next, actorUserId);
   const intervals = PRESET_AGENT_INTERVALS[name];
   const db = svc();
-  await Promise.all(
+  const results = await Promise.all(
     Object.entries(intervals).map(([key, minutes]) =>
       db.from("agents").update({ interval_minutes: minutes, updated_at: new Date().toISOString() }).eq("key", key),
     ),
   );
+  // The settings are already saved; a failed interval update must not pass silently.
+  for (const result of results) if (result.error) throw new Error(`Preset saved, but an agent interval could not be updated: ${result.error.message}`);
   await audit(actorUserId, "policy.preset", "policy", { preset: name });
   return next;
 }

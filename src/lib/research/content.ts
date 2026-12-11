@@ -226,6 +226,8 @@ export type CreateDraftInput = {
   sessionId?: string;
   /** …or on this finding. */
   findingId?: string;
+  /** Where the request came from, for cost attribution of drafts made from a finding (a conversation's own origin wins). */
+  origin?: "app" | "api" | "mcp" | "extension";
 };
 
 /**
@@ -245,7 +247,7 @@ export async function createDraft(actor: Actor, input: CreateDraftInput, opts: {
   if (!actor.emailVerified) throw new ResearchError("not_verified", "Please confirm your email address before creating drafts.");
   if (!providerConfigured()) throw new ResearchError("unavailable", "Drafting isn't available right now. Please try again later.");
 
-  const source: DraftSource = { session_id: null, run_id: null, finding_id: null, request, count: input.count ?? null, origin: "app" };
+  const source: DraftSource = { session_id: null, run_id: null, finding_id: null, request, count: input.count ?? null, origin: input.origin ?? "app" };
   if (input.sessionId !== undefined) {
     if (!isUuid(input.sessionId)) throw new ResearchError("not_found", "We couldn't find that conversation.");
     const session = unwrap(

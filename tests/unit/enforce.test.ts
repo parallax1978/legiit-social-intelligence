@@ -297,6 +297,14 @@ describe("trends", () => {
     expect(out.body.limitations.some((l) => l.startsWith(NOT_A_TREND))).toBe(true);
   });
 
+  it("a trend resting on no usable post is dropped without a misleading one-creator note", () => {
+    const evidence = [ev("P1", { handle: "a", role: "discussion" })];
+    const out = enforceReport(draft({ trends: [{ name: "Audit videos", description: "Everyone is doing it [P1, P7].", evidence: ["P1", "P7"] }] }), ctxFor(evidence));
+    expect(out.body.trends).toHaveLength(0);
+    expect(out.removed.no_supporting_evidence).toBe(1);
+    expect(out.body.limitations.some((l) => l.startsWith(NOT_A_TREND))).toBe(false);
+  });
+
   it("status and basis are decided by code from the posts", () => {
     const evidence = [ev("P1", { handle: "a" }), ev("P2", { handle: "b", role: "emerging" }), ev("P3", { handle: "c", role: "discussion" })];
     const out = enforceReport(

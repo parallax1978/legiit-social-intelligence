@@ -4,7 +4,7 @@ import { PostEvidence } from "@/components/evidence/PostEvidence";
 import { Avatar } from "@/components/ui/Basics";
 import type { Finding, FindingBody } from "@/lib/feed/types";
 import { compact, plural } from "@/lib/format";
-import { cn } from "./cn";
+import { cn } from "@/lib/ui/cn";
 import { RefText, ScopedEvidence, aliasesOf, citedAliases, findingScope } from "./EvidenceText";
 
 /**

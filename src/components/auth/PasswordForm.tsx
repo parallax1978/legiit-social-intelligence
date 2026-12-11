@@ -48,7 +48,7 @@ export function PasswordForm({
       <Field label="Type it again" htmlFor="password-repeat" error={state.fieldErrors?.confirmPassword}>
         <PasswordInput id="password-repeat" name="confirmPassword" autoComplete="new-password" required {...errorProps(state, "confirmPassword", "password-repeat")} />
       </Field>
-      <SubmitButton variant={mode === "change" ? "secondary" : "primary"} size={mode === "change" ? "md" : "lg"} className={mode === "change" ? undefined : "w-full"}>
+      <SubmitButton variant={mode === "change" ? "secondary" : "primary"} size={mode === "change" ? "md" : "lg"} className={mode === "change" ? "self-start" : "w-full"}>
         {label}
       </SubmitButton>
     </form>

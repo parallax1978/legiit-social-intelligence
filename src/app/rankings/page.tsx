@@ -73,6 +73,13 @@ export default function RankingsPage({ searchParams }: { searchParams: SearchPar
 
 async function RankingList() {
   const list = await loadRankings();
+  if (!list) {
+    return (
+      <EmptyState title="The rankings are not available right now">
+        We couldn&apos;t load the rankings just now. Please try again in a minute.
+      </EmptyState>
+    );
+  }
   if (list.items.length === 0) {
     return (
       <EmptyState

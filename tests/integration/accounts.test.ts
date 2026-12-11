@@ -1205,9 +1205,14 @@ describe("the proxy (findings 4 and 12)", () => {
   const forwardedPath = (response: Response) => response.headers.get("x-middleware-request-x-li-path");
 
   it("passes the requested path on, ignores a forged one, and leaves machine endpoints and files alone", async () => {
-    const page = await proxy(new NextRequest(`${origin}/research/abc?tab=sources&_rsc=1x2y3`, { headers: { "x-li-path": "https://evil.example/" } }), event);
+    const page = await proxy(new NextRequest(`${origin}/creators/abc?tab=sources&_rsc=1x2y3`, { headers: { "x-li-path": "https://evil.example/" } }), event);
     expect(page.status).toBe(200);
-    expect(forwardedPath(page)).toBe("/research/abc?tab=sources");
+    expect(forwardedPath(page)).toBe("/creators/abc?tab=sources");
+    // A signed-in page asked for without a session goes straight to sign-in, remembering the page.
+    const signedOut = await proxy(new NextRequest(`${origin}/research/abc?tab=sources`), event);
+    expect(signedOut.status).toBe(307);
+    const location = new URL(signedOut.headers.get("location") ?? "", origin);
+    expect(location.pathname + location.search).toBe("/login?next=%2Fresearch%2Fabc%3Ftab%3Dsources");
     for (const path of ["/api/v1/library", "/api/cron/tick", "/api/worker/run", "/api/mcp", "/_next/static/chunks/main.js", "/logo.png", "/robots.txt"]) {
       const skipped = await proxy(new NextRequest(`${origin}${path}`, { headers: { cookie: `${SESSION_COOKIE_NAME}=base64-bm90LWEtc2Vzc2lvbg` } }), event);
       expect(forwardedPath(skipped), path).toBeNull();

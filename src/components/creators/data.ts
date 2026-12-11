@@ -1,6 +1,7 @@
 import "server-only";
 import { cacheLife, cacheTag } from "next/cache";
 import type { Actor } from "@/lib/auth/actor";
+import { describeError } from "@/lib/errors";
 import { getPublicCreator, listPublicCreators } from "@/lib/creators/public";
 import { listRankings } from "@/lib/creators/rankings";
 import { listCreatorReports } from "@/lib/creators/report";
@@ -24,12 +25,23 @@ export async function loadPublicCreator(handle: string): Promise<PublicCreatorVi
 /** Most creators the rankings page lists. */
 export const RANKINGS_SHOWN = 100;
 
-/** The listed creators, best score first (at most 100). Cached and tagged. */
-export async function loadRankings(): Promise<RankingList> {
+/**
+ * The listed creators, best score first (at most 100), or null when the library cannot be read
+ * right now (for example while building without a database). Cached and tagged; a failure is
+ * cached for seconds only, so the page recovers on its own.
+ */
+export async function loadRankings(): Promise<RankingList | null> {
   "use cache";
-  cacheLife("minutes");
   cacheTag(RANKINGS_TAG);
-  return listRankings({ limit: RANKINGS_SHOWN });
+  try {
+    const list = await listRankings({ limit: RANKINGS_SHOWN });
+    cacheLife("minutes");
+    return list;
+  } catch (err) {
+    console.warn("[creators] rankings could not be read", describeError(err));
+    cacheLife("seconds");
+    return null;
+  }
 }
 
 /**

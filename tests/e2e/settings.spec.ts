@@ -56,13 +56,22 @@ function newPassword(): string {
   return `Kx7-${randomBytes(6).toString("hex")}-Qz!`;
 }
 
-async function createAccount(label: string): Promise<Account> {
+/**
+ * A confirmed account. `signsIn` also gives it its profile now: an account without one counts as a
+ * new sign-up at its first sign-in, and sign-ups are limited per network address, which every run
+ * on this machine shares.
+ */
+async function createAccount(label: string, opts: { signsIn?: boolean } = {}): Promise<Account> {
   const email = `settings-${label}-${randomBytes(4).toString("hex")}@example.test`;
   const password = newPassword();
   const { data, error } = await db().auth.admin.createUser({ email, password, email_confirm: true, app_metadata: { li_origin: "intel" } });
   if (error || !data.user) throw new Error(`Could not create a test account: ${error?.message ?? "no user"}`);
   const account = { id: data.user.id, email, password };
   created.push(account);
+  if (opts.signsIn) {
+    const profile = await db().from("profiles").insert({ user_id: account.id });
+    if (profile.error) throw new Error(`Could not create the test profile: ${profile.error.message}`);
+  }
   return account;
 }
 
@@ -72,15 +81,25 @@ async function createAccount(label: string): Promise<Account> {
  * try the whole step again rather than fail.
  */
 const SLOW_DOWN = /Too many attempts|We're busy/;
-const PATIENT_TIMEOUT = 600_000;
+const PATIENT_TIMEOUT = 900_000;
 
-async function patiently(page: Page, attempt: () => Promise<void>, settled: () => Promise<boolean>): Promise<void> {
+/**
+ * The per-account password-check counters of a test account. A "busy" answer still counts against
+ * them, so waiting out the app-wide limit could otherwise lock the account for 15 minutes. These
+ * rows belong to this run's own accounts.
+ */
+async function clearPasswordLimits(userId: string): Promise<void> {
+  await db().from("rate_limits").delete().in("bucket", [`pwcheck:user:${userId}`, `pwupdate:user:${userId}`]);
+}
+
+async function patiently(page: Page, attempt: () => Promise<void>, settled: () => Promise<boolean>, opts: { account?: Account } = {}): Promise<void> {
   const slowDown = page.getByRole("alert").filter({ hasText: SLOW_DOWN });
-  for (let round = 0; round < 25; round += 1) {
+  for (let round = 0; round < 16; round += 1) {
+    if (opts.account) await clearPasswordLimits(opts.account.id);
     await attempt();
     await expect.poll(async () => (await settled()) || (await slowDown.count()) > 0, { timeout: 60_000 }).toBe(true);
     if (await settled()) return;
-    await page.waitForTimeout(20_000);
+    await page.waitForTimeout(30_000);
   }
   throw new Error("The app kept asking to slow down.");
 }
@@ -101,7 +120,16 @@ async function signIn(page: Page, account: Account, next: string): Promise<void>
 
 /** Open a page and wait until it has finished loading, so typing never races the page starting up. */
 async function open(target: Page, path: string): Promise<void> {
-  await target.goto(path);
+  for (let tries = 0; ; tries += 1) {
+    try {
+      await target.goto(path);
+      break;
+    } catch (err) {
+      // The development server drops a connection now and then while it recompiles.
+      if (tries >= 4 || !/ERR_CONNECTION|ERR_EMPTY_RESPONSE|ERR_ABORTED/.test(String(err))) throw err;
+      await target.waitForTimeout(3_000);
+    }
+  }
   await target.waitForLoadState("networkidle");
 }
 
@@ -140,7 +168,7 @@ let referralCode = "";
 
 test.beforeAll(async ({ browser }, info) => {
   info.setTimeout(PATIENT_TIMEOUT);
-  owner = await createAccount("owner");
+  owner = await createAccount("owner", { signsIn: true });
   context = await deviceContext(browser, info);
   page = await context.newPage();
   await signIn(page, owner, "/settings");
@@ -369,10 +397,10 @@ test("security: the current password is required to change it", async () => {
   };
 
   const wrong = page.locator("#password-current-error");
-  await patiently(page, () => fillForm(`${owner.password}x`), () => wrong.isVisible());
+  await patiently(page, () => fillForm(`${owner.password}x`), () => wrong.isVisible(), { account: owner });
   await expect(wrong).toContainText("That password is not correct.");
 
-  await patiently(page, () => fillForm(owner.password), async () => /\/settings\/security\?done=password$/.test(page.url()));
+  await patiently(page, () => fillForm(owner.password), async () => /\/settings\/security\?done=password$/.test(page.url()), { account: owner });
   await expect(page.getByText("Password changed")).toBeVisible();
   owner.password = next;
 
@@ -405,12 +433,12 @@ test("delete account: says what happens, needs the password, then removes the ac
   await expect(page.getByText("Your invite link stops working", { exact: false })).toBeVisible();
 
   const wrong = page.locator("#delete-password-error");
-  await patiently(page, () => confirm(`${owner.password}x`), () => wrong.isVisible());
+  await patiently(page, () => confirm(`${owner.password}x`), () => wrong.isVisible(), { account: owner });
   await expect(wrong).toContainText("That password is not correct.");
   const { data: stillThere } = await db().auth.admin.getUserById(owner.id);
   expect(stillThere.user?.id).toBe(owner.id);
 
-  await patiently(page, () => confirm(owner.password), async () => /\/login\?notice=account_deleted/.test(page.url()));
+  await patiently(page, () => confirm(owner.password), async () => /\/login\?notice=account_deleted/.test(page.url()), { account: owner });
 
   const { data } = await db().auth.admin.getUserById(owner.id);
   expect(data.user).toBeNull();

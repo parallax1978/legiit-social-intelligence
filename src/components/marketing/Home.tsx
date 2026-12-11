@@ -8,7 +8,7 @@ import { ButtonLink } from "@/components/ui/Button";
 import type { Finding } from "@/lib/feed/types";
 import { compact, dateTimeUTC, multiple, percent } from "@/lib/format";
 import type { EvidenceItem } from "@/lib/research/types";
-import { cn } from "./cn";
+import { cn } from "@/lib/ui/cn";
 import { CallToAction } from "./CallToAction";
 import { loadHomeContent } from "./data";
 import { MomentumFinding } from "./Findings";

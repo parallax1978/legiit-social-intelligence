@@ -1,7 +1,7 @@
 import { createServerClient } from "@supabase/ssr";
 import { NextResponse, type NextFetchEvent, type NextRequest } from "next/server";
-import { REFERRAL_COOKIE, REFERRAL_COOKIE_MAX_AGE_SECONDS, normalizeReferralCode, proxyApplies, recordReferralVisit } from "@/lib/auth/proxy-helpers";
-import { REQUEST_PATH_HEADER } from "@/lib/auth/redirects";
+import { REFERRAL_COOKIE, REFERRAL_COOKIE_MAX_AGE_SECONDS, normalizeReferralCode, proxyApplies, recordReferralVisit, signInFirst } from "@/lib/auth/proxy-helpers";
+import { REQUEST_PATH_HEADER, loginPath } from "@/lib/auth/redirects";
 import { isSessionCookieName, sessionCookieOptions, sessionWrites, watchAuthCalls } from "@/lib/auth/session-cookie";
 import { env } from "@/lib/env";
 import { clientIp } from "@/lib/limits/ip";
@@ -16,8 +16,9 @@ import type { Database } from "@/lib/supabase/database.types";
  * 2. tells the page which path was asked for, so a signed-out visitor can be sent back after signing in;
  * 3. remembers a referral code (`?ref=CODE`) in a cookie and counts the visit in the background.
  *
- * It never decides who may see a page: pages, server actions and route handlers do that themselves
- * (`requireActor()` and friends). It must never fail a request, so every step is allowed to fail quietly.
+ * As a shortcut only, a visitor with no session cookie at all who opens a signed-in page is sent to
+ * the sign-in page at once (instead of the page doing it after rendering). It never decides who may
+ * see a page: pages, server actions and route handlers do that themselves (`requireActor()` and friends). It must never fail a request, so every step is allowed to fail quietly.
  *
  * Nothing it imports may carry `import "server-only"` (docs/notes/NEXT_CONVENTIONS.md, section 2).
  */
@@ -58,8 +59,13 @@ export async function proxy(request: NextRequest, event: NextFetchEvent): Promis
   };
   let response = forward();
 
+  const hasSession = request.cookies.getAll().some((cookie) => isSessionCookieName(cookie.name));
+  if (!hasSession && request.method === "GET" && signInFirst(request.nextUrl.pathname)) {
+    response = NextResponse.redirect(new URL(loginPath({ next: requested }), request.url), 307);
+  }
+
   try {
-    if (request.cookies.getAll().some((cookie) => isSessionCookieName(cookie.name))) {
+    if (hasSession) {
       const authCalls = watchAuthCalls();
       const supabase = createServerClient<Database, "intel">(env.supabaseUrl(), env.supabaseAnonKey(), {
         db: { schema: "intel" },

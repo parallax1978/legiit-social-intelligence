@@ -105,7 +105,7 @@ async function Referrals({ searchParams }: { searchParams: SearchParams }) {
                 automatically.
               </>
             ) : (
-              <>It then counts as confirmed. Invites don&rsquo;t add extra research at the moment; anything you have already earned still shows above.</>
+              <>It then counts as confirmed. Invites don&rsquo;t add extra research at the moment.</>
             )}
           </li>
         </ol>

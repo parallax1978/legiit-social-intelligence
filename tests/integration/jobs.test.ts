@@ -1612,7 +1612,8 @@ describe("scheduler tick", () => {
     const dueRow = await agent(due);
     expect(ms(dueRow.last_run_at)).toBe(now.getTime());
     expect(ms(dueRow.next_run_at)).toBe(now.getTime() + 45 * MINUTE);
-    expect(ms((await agent(overdue)).next_run_at)).toBe(now.getTime() + 10 * MINUTE);
+    // The schedule keeps its own grid (previous due time plus the interval), so it does not drift.
+    expect(ms((await agent(overdue)).next_run_at)).toBe(now.getTime() + 9 * MINUTE);
     // Agents that are not due, paused or switched off are left exactly as they were.
     expect(ms((await agent(notYet)).next_run_at)).toBe(now.getTime() + MINUTE);
     for (const key of [notYet, paused, disabled]) expect((await agent(key)).last_run_at).toBeNull();
@@ -1626,8 +1627,8 @@ describe("scheduler tick", () => {
     expect(await runSchedulerTick(later, {}, { onlyAgents: keys })).toEqual({ agentTicks: 2, sweeps: 0, recovered: 0, skipped: [] });
     expect(await tickJobs(keys)).toHaveLength(3);
     expect((await tickJobs([overdue])).map((j) => j.id)).toEqual([overdueJob?.id]);
-    expect(ms((await agent(overdue)).next_run_at)).toBe(later.getTime() + 10 * MINUTE);
-    expect(ms((await agent(notYet)).next_run_at)).toBe(later.getTime() + 360 * MINUTE);
+    expect(ms((await agent(overdue)).next_run_at)).toBe(now.getTime() + 19 * MINUTE);
+    expect(ms((await agent(notYet)).next_run_at)).toBe(now.getTime() + 361 * MINUTE);
     expect(ms((await agent(due)).next_run_at)).toBe(now.getTime() + 45 * MINUTE);
   });
 
@@ -1640,7 +1641,7 @@ describe("scheduler tick", () => {
     expect(ticks.reduce((sum, t) => sum + t.agentTicks, 0)).toBe(1);
     expect(ticks.flatMap((t) => t.skipped)).toEqual([]);
     expect(await tickJobs([key])).toHaveLength(1);
-    expect(ms((await agent(key)).next_run_at)).toBe(now.getTime() + 30 * MINUTE);
+    expect(ms((await agent(key)).next_run_at)).toBe(now.getTime() + 29 * MINUTE);
   });
 
   it("queues a new tick once the previous one has finished", async () => {

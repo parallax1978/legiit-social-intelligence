@@ -157,7 +157,10 @@ export async function getHealth(actor: Actor | null, now: Date, opts: { forcePro
   return {
     checks,
     config: describeConfig(env.status()),
-    configNotes: modeNotes({ fakeProvider: env.fakeProvider(), emailTransport: env.emailTransport(), production: env.isProduction() }),
+    configNotes: [
+      ...env.configProblems().map((p) => `${p.problem} ${p.disables}`),
+      ...modeNotes({ fakeProvider: env.fakeProvider(), emailTransport: env.emailTransport(), production: env.isProduction() }),
+    ],
     events,
   };
 }

@@ -179,13 +179,21 @@ const KICK_TIMEOUT_MS = 5_000;
  * In a route handler or server action, pass this to `after()` so the platform keeps the
  * invocation alive until the request has actually left: `after(() => requestWorkerRun())`.
  */
+/** Headers for the wake-up call: the cron secret, plus the protection bypass on a protected preview. */
+function workerHeaders(secret: string): Record<string, string> {
+  const headers: Record<string, string> = { authorization: `Bearer ${secret}` };
+  const bypass = env.protectionBypass();
+  if (bypass) headers["x-vercel-protection-bypass"] = bypass;
+  return headers;
+}
+
 export async function requestWorkerRun(): Promise<boolean> {
   try {
     const secret = env.cronSecret();
     if (!secret || process.env.VITEST) return false;
     const response = await fetch(`${env.siteUrl()}/api/worker/run`, {
       method: "POST",
-      headers: { authorization: `Bearer ${secret}` },
+      headers: workerHeaders(secret),
       cache: "no-store",
       signal: AbortSignal.timeout(KICK_TIMEOUT_MS),
     });

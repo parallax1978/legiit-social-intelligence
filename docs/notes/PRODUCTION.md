@@ -71,3 +71,39 @@ Read-only checks against the live services. No values of secrets are recorded he
 - The Data API now exposes `public, graphql_public, intel` (the update reported a time-out but the setting reads
   back as applied).
 - Not touched: anything in `public` or `auth`, the old app's trigger on new accounts, auth settings.
+
+## Vercel variables added (2026-12-11, 12:20 UTC; values never displayed)
+
+- `APP_SECRET`: fresh 48-byte random value, Production and Preview, type sensitive.
+- `NEXT_PUBLIC_SITE_URL` = https://legiit-intelligence.vercel.app, Production.
+- Preview only, copied server-to-server from the Supabase Management API: `NEXT_PUBLIC_SUPABASE_URL`,
+  `NEXT_PUBLIC_SUPABASE_ANON_KEY` (encrypted), `SUPABASE_SERVICE_ROLE_KEY` (sensitive).
+- The old app reads none of these names (docs/notes/LEGACY_AUDIT.md §variables), so the live site is unaffected.
+
+## Switch-over runbook (prepared 2026-12-11; each step needs the owner's go-ahead)
+
+The new app is deployed into the existing Vercel project as a preview first. Previews run no cron jobs, so until the
+switch-over only the old app spends on background work. Production cron jobs belong to whichever deployment is
+promoted, so promoting the new app stops the old app's crons in the same moment.
+
+1. **Check the preview.** Smoke checks (pages, sign-up email, one research question, the API, the MCP endpoint). A
+   protected preview can only be checked by a browser that is signed in to Vercel, or with a Protection Bypass for
+   Automation secret (Vercel → Project → Settings → Deployment Protection). With the bypass on, Vercel gives every
+   deployment `VERCEL_AUTOMATION_BYPASS_SECRET`, and the worker's wake-up call uses it automatically.
+2. **New scheduler secret.** In the old app the `CRON_SECRET` value also unlocks quota bypasses on two public routes
+   (LEGACY_AUDIT §0.2 item 4). Give the project a fresh `CRON_SECRET` before the production build. Deployments
+   keep the copy they were built with, so the old production deployment is not affected.
+3. **Promote** the checked deployment to production (Vercel → Deployments → ⋯ → Promote). The production domain
+   then serves the new app and the per-minute tick (`vercel.json`) starts.
+4. **Stop the old app's background spending** with the database levers in LEGACY_AUDIT §3.6 (A and B; D for its
+   digest emails). Save the current `public.system_settings` rows first. Old deployment addresses stay reachable;
+   these levers make every money-spending path in the old code refuse.
+5. **Watch** Admin → Health and Costs for an hour: scheduler and worker heartbeats every minute, no errors, spend
+   in line with the chosen preset.
+6. **Afterwards (security hygiene).** Rotate the project's legacy JWT secret or move to the new API keys (the old
+   one was exposed in a build log on 2026-12-11); raise the auth server's per-address limits and set
+   `AUTH_*_PER_MINUTE` to match; turn on "secure password change"; consider CAPTCHA on sign-up.
+
+**Rollback:** promote the previous production deployment (the old app) in Vercel. It is instant, and the old
+crons resume with it. Lift the §3.6 levers again by restoring the saved `system_settings` rows. The `intel` schema
+is separate and can stay; the old app never reads it.

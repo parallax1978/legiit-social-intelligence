@@ -8,7 +8,7 @@ import { compact, dateUTC, plural } from "@/lib/format";
 import type { EvidenceItem } from "@/lib/research/types";
 import { DRAFT_KIND_LABEL, DRAFT_PLATFORM_LABEL } from "@/lib/research/types";
 import type { CreatorReportSnapshot, DraftSnapshot, ResearchSnapshot, SharedReport, SharedView } from "@/lib/share";
-import { cn } from "./cn";
+import { cn } from "@/lib/ui/cn";
 import { Interpretation } from "./Findings";
 
 /**

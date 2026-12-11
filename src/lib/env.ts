@@ -48,7 +48,9 @@ function isDeployedProduction(): boolean {
 function siteUrl(): string {
   const explicit = read("NEXT_PUBLIC_SITE_URL");
   if (explicit) return stripTrailingSlash(explicit);
-  const vercel = read("VERCEL_PROJECT_PRODUCTION_URL") ?? read("VERCEL_URL");
+  // A preview deployment is a site of its own: its links and its calls to itself must never go to
+  // the production domain (which, before the switch-over, is still the previous app).
+  const vercel = process.env.VERCEL_ENV === "production" ? (read("VERCEL_PROJECT_PRODUCTION_URL") ?? read("VERCEL_URL")) : read("VERCEL_URL");
   if (vercel) return `https://${stripTrailingSlash(vercel)}`;
   return "http://localhost:3000";
 }
@@ -127,6 +129,11 @@ export const env = {
     return read("RESEND_API_KEY") ? "resend" : "none";
   },
   mailpitUrl: () => read("MAILPIT_URL") ?? "http://127.0.0.1:54324",
+  /**
+   * Vercel's "Protection Bypass for Automation" secret, which Vercel sets on its own once the owner
+   * turns that on. Lets a protected preview deployment wake its own worker. Null when not set.
+   */
+  protectionBypass: () => read("VERCEL_AUTOMATION_BYPASS_SECRET"),
   /**
    * Which pieces of configuration are present (for the admin health page). Never returns values.
    * `app_secret` and `site_url_https` are false on the production deployment when the matching

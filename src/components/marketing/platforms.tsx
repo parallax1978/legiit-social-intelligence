@@ -1,5 +1,5 @@
 import { Tag } from "@/components/ui/Basics";
-import { cn } from "./cn";
+import { cn } from "@/lib/ui/cn";
 
 /**
  * The platforms Legiit Intelligence reads. X is the only live one; the others are shown as

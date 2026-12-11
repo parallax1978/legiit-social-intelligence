@@ -686,7 +686,8 @@ export async function signIn(input: unknown, meta: RequestMeta, deps: Partial<Fl
   const { email, password, next } = parsed.data;
 
   try {
-    const perIp = await takeLimit(buckets.signInIp(meta.ip), d.limits.signInPerIp);
+    const ipBucket = buckets.signInIp(meta.ip);
+    const perIp = await takeLimit(ipBucket, d.limits.signInPerIp);
     if (!perIp.allowed) return rateLimited(perIp);
     const netBucket = buckets.signInEmailNetwork(email, meta.ip);
     const perNetwork = await takeLimit(netBucket, d.limits.signInPerEmailNetwork);
@@ -701,9 +702,14 @@ export async function signIn(input: unknown, meta: RequestMeta, deps: Partial<Fl
       await giveBack(netBucket, d.limits.signInPerEmailNetwork, perNetwork);
       await giveBack(emailBucket, d.limits.signInPerEmail, perEmail);
     };
+    // When the attempt never reached a verdict (we or the sign-in service were busy), it counts nowhere.
+    const forgiveAll = async () => {
+      await forgive();
+      await giveBack(ipBucket, d.limits.signInPerIp, perIp);
+    };
     const everyone = await takeLimit(buckets.signInAll(d.globalScope), { limit: d.authBudget.passwordSignInsPerMinute, windowSeconds: 60 });
     if (!everyone.allowed) {
-      await forgive();
+      await forgiveAll();
       return busy();
     }
 
@@ -714,11 +720,11 @@ export async function signIn(input: unknown, meta: RequestMeta, deps: Partial<Fl
       await settle(startedAt, d.minDurationMs.other);
       if (!error) return await unavailable("sign-in", new Error("no session returned"));
       if (isBusy(error)) {
-        await forgive();
+        await forgiveAll();
         return busy();
       }
       if (isOutage(error)) {
-        await forgive();
+        await forgiveAll();
         return await unavailable("sign-in", error);
       }
       if (error.code === "email_not_confirmed") await offerConfirmation(d, email);
@@ -829,15 +835,27 @@ type PasswordCheck = "ok" | "wrong" | "rate_limited" | "busy" | "unavailable";
 
 /** Check a password that the signed-in customer typed again, without touching their session. */
 async function checkCurrentPassword(d: FlowDeps, account: { userId: string; email: string }, password: string): Promise<PasswordCheck> {
-  const limit = await takeLimit(buckets.passwordCheck(account.userId), d.limits.passwordCheckPerUser);
+  const bucket = buckets.passwordCheck(account.userId);
+  const limit = await takeLimit(bucket, d.limits.passwordCheckPerUser);
   if (!limit.allowed) return "rate_limited";
+  // A check that never reached a verdict (busy, outage) does not count against the account.
+  const forgive = () => giveBack(bucket, d.limits.passwordCheckPerUser, limit);
   const everyone = await takeLimit(buckets.signInAll(d.globalScope), { limit: d.authBudget.passwordSignInsPerMinute, windowSeconds: 60 });
-  if (!everyone.allowed) return "busy";
+  if (!everyone.allowed) {
+    await forgive();
+    return "busy";
+  }
   const client = d.passwordClient();
   const { data, error } = await client.auth.signInWithPassword({ email: account.email, password });
   if (error || !data.user) {
-    if (error && isBusy(error)) return "busy";
-    if (error && isOutage(error)) return "unavailable";
+    if (error && isBusy(error)) {
+      await forgive();
+      return "busy";
+    }
+    if (error && isOutage(error)) {
+      await forgive();
+      return "unavailable";
+    }
     return "wrong";
   }
   const matches = data.user.id === account.userId;

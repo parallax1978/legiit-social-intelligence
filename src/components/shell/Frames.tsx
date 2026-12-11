@@ -80,7 +80,8 @@ export function Page({
 
 const MARKETING_LINKS = [
   { href: "/#how-it-works", label: "How it works" },
-  { href: "/creators", label: "Creator check" },
+  { href: "/topics", label: "Topics" },
+  { href: "/rankings", label: "Rankings" },
   { href: "/platforms", label: "Platforms" },
   { href: "/developers", label: "Developers" },
 ];
@@ -89,7 +90,7 @@ const MARKETING_LINKS = [
 export function MarketingHeader({ signedIn = false }: { signedIn?: boolean }) {
   return (
     <header className="sticky top-0 z-40 border-b border-transparent bg-[var(--header-bg)] backdrop-blur-xl [&:not(:hover)]:border-line/60">
-      <div className="page-x mx-auto flex h-16 w-full max-w-page items-center gap-8">
+      <div className="page-x mx-auto flex h-16 w-full max-w-page items-center gap-4 sm:gap-8">
         <Link href="/" aria-label="Legiit Intelligence home" className="shrink-0 rounded-sm">
           <ProductMark />
         </Link>
@@ -115,7 +116,8 @@ export function MarketingHeader({ signedIn = false }: { signedIn?: boolean }) {
                 Sign in
               </ButtonLink>
               <ButtonLink href="/signup" variant="primary" size="sm">
-                Create free account
+                <span className="max-[419px]:hidden">Create free account</span>
+                <span className="min-[420px]:hidden">Join free</span>
               </ButtonLink>
             </>
           )}
@@ -139,6 +141,7 @@ export function MarketingFooter() {
           title="Product"
           links={[
             { href: "/#how-it-works", label: "How it works" },
+            { href: "/topics", label: "Topics" },
             { href: "/creators", label: "Creator check" },
             { href: "/rankings", label: "Creator rankings" },
             { href: "/platforms", label: "Platforms" },

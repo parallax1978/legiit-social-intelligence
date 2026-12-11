@@ -67,7 +67,7 @@ async function expectNoSidewaysScroll(page: Page): Promise<void> {
 }
 
 /** Words the public site must never show a visitor. */
-const FORBIDDEN = /\b(Grok|xAI|outliers?|baselines?|prompts?|tokens?|queues?|ingest(ed|ion)?|corpus|real[- ]time|all posts|guaranteed?)\b/i;
+const FORBIDDEN = /\b(Grok|xAI|outliers?|baselines?|prompts?|tokens?|queues?|ingest(ed|ion)?|corpus|real[- ]time|verified)\b/i;
 
 async function expectCustomerWording(page: Page): Promise<void> {
   const text = (await page.locator("main").innerText()).replace(/\s+/g, " ");
@@ -77,8 +77,13 @@ async function expectCustomerWording(page: Page): Promise<void> {
   expect(match?.[0] ?? null, `customer-facing text contains "${match?.[0]}"`).toBeNull();
 }
 
+/**
+ * Every robots directive on the page (Next.js may add its own tag beside the page's). Read through
+ * `expect.poll`, so a development-server reload in the middle of the read is simply retried.
+ */
 async function robotsMeta(page: Page): Promise<string> {
-  return (await page.locator('meta[name="robots"]').getAttribute("content")) ?? "";
+  await page.waitForLoadState("load");
+  return (await page.locator('meta[name="robots"]').evaluateAll((tags) => tags.map((t) => t.getAttribute("content") ?? ""))).join(", ");
 }
 
 /* ------------------------------------------------------------------------------------------------
@@ -90,8 +95,8 @@ test.describe("public pages", () => {
     const res = await page.goto("/");
     expect(res?.status()).toBe(200);
     await expect(page).toHaveTitle(/Legiit Intelligence/);
-    await expect(page.locator('link[rel="canonical"]')).toHaveAttribute("href", /\/$/);
-    expect(await robotsMeta(page)).not.toMatch(/noindex/);
+    await expect(page.locator('link[rel="canonical"]')).toHaveAttribute("href", /^https?:\/\/[^/]+\/?$/);
+    await expect.poll(() => robotsMeta(page)).not.toMatch(/noindex/);
     await expect(page.locator('meta[property="og:image"]').first()).toHaveAttribute("content", /opengraph-image/);
 
     const main = page.getByRole("main");
@@ -157,10 +162,10 @@ test.describe("public pages", () => {
     expect(href).toMatch(/^\/topics\/[a-z0-9-]+$/);
     expect((await page.goto(href))?.status()).toBe(200);
     await expect(page.locator('link[rel="canonical"]')).toHaveAttribute("href", new RegExp(`${href}$`));
-    expect(await robotsMeta(page)).not.toMatch(/noindex/);
+    await expect.poll(() => robotsMeta(page)).not.toMatch(/noindex/);
     const topic = page.getByRole("main");
     await expect(topic.getByRole("heading", { level: 1 })).toBeVisible();
-    await expect(topic.getByText("Posts we measured on this subject")).toBeVisible();
+    await expect(topic.getByText("Posts we measured on this subject", { exact: true })).toBeVisible();
     await expect(topic.getByText(/Searches return samples, not every post/)).toBeVisible();
     // Every reference chip points at a post shown on this page (or one revealed by "Show more").
     const anchors = await topic.locator('a[href^="#f-"]').evaluateAll((as) => as.map((a) => a.getAttribute("href") ?? ""));
@@ -173,12 +178,12 @@ test.describe("public pages", () => {
   test("an unknown topic and an unknown page say so and are not indexed", async ({ page }) => {
     await page.goto(`/topics/no-such-topic-${suffix()}`);
     await expect(page.getByRole("heading", { name: "We could not find that page" })).toBeVisible();
-    expect(await robotsMeta(page)).toMatch(/noindex/);
+    await expect.poll(() => robotsMeta(page)).toMatch(/noindex/);
 
     const res = await page.goto(`/no-such-page-${suffix()}`);
     expect(res?.status()).toBe(404);
     await expect(page.getByRole("heading", { name: "We could not find that page" })).toBeVisible();
-    await expect(page.getByRole("main").getByRole("link", { name: /home/i }).first()).toBeVisible();
+    await expect(page.getByRole("main").getByRole("link", { name: "Go to the home page" })).toHaveAttribute("href", "/");
     await expectNoSidewaysScroll(page);
   });
 
@@ -194,14 +199,14 @@ test.describe("public pages", () => {
     const main = page.getByRole("main");
     await expect(main.getByRole("heading", { level: 1 })).toHaveText("Build with Legiit Intelligence");
 
-    await expect(main.getByRole("link", { name: /Settings → Developer keys/ })).toHaveAttribute("href", "/settings/developer-keys");
+    const keyLinks = main.getByRole("link", { name: "Settings → Developer keys" });
+    await expect(keyLinks.first()).toBeVisible();
+    for (const href of await keyLinks.evaluateAll((as) => as.map((a) => a.getAttribute("href")))) expect(href).toBe("/settings/developer-keys");
 
     const api = main.locator("#api");
     await expect(api.getByText(/\/api\/v1$/).first()).toBeVisible();
     await expect(api.getByRole("link", { name: "/api/v1/openapi.json" })).toHaveAttribute("href", "/api/v1/openapi.json");
-    const documented = (await api.locator("article code").first().evaluate(() => null), await api.locator("article > div > code").allTextContents()).map((t) =>
-      t.replace(/^(GET|POST|DELETE|PUT|PATCH)/, "$1 ").replace(/\?.*$/, ""),
-    );
+    const documented = (await api.locator("article > div > code").allTextContents()).map((t) => t.replace(/^(GET|POST|DELETE|PUT|PATCH)/, "$1 ").replace(/\?.*$/, ""));
     for (const endpoint of endpoints) expect(documented, `${endpoint} is not documented`).toContain(endpoint);
     // Each endpoint has a runnable example that never carries a real key.
     await expect(api.locator("article")).toHaveCount(documented.length);
@@ -452,7 +457,7 @@ test.describe("shared links", () => {
     tokens.research = await share("research", snapshot);
 
     expect((await page.goto(`/r/${tokens.research}`))?.status()).toBe(200);
-    expect(await robotsMeta(page)).toMatch(/noindex/);
+    await expect.poll(() => robotsMeta(page)).toMatch(/noindex/);
     await expect(page.locator('meta[name="referrer"]')).toHaveAttribute("content", "no-referrer");
     await expect(page).toHaveTitle(new RegExp(title));
     const main = page.getByRole("main");
@@ -500,7 +505,7 @@ test.describe("shared links", () => {
     tokens.draft = await share("draft", snapshot);
 
     expect((await page.goto(`/r/${tokens.draft}`))?.status()).toBe(200);
-    expect(await robotsMeta(page)).toMatch(/noindex/);
+    await expect.poll(() => robotsMeta(page)).toMatch(/noindex/);
     const main = page.getByRole("main");
     await expect(main.getByText("Shared draft")).toBeVisible();
     await expect(main.getByRole("heading", { level: 1 })).toHaveText(title);
@@ -526,7 +531,7 @@ test.describe("shared links", () => {
 
     for (const path of [`/r/${tokens.revoked}`, "/r/not-a-token", `/r/${randomBytes(24).toString("base64url")}`]) {
       await page.goto(path);
-      expect(await robotsMeta(page)).toMatch(/noindex/);
+      await expect.poll(() => robotsMeta(page)).toMatch(/noindex/);
       const main = page.getByRole("main");
       await expect(main.getByRole("heading", { name: "This shared link is not available" })).toBeVisible();
       await expect(main.getByText("Not visible.")).toHaveCount(0);

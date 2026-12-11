@@ -1,7 +1,7 @@
 import type { ReactNode } from "react";
 import { PostEvidence, PostQuote } from "@/components/evidence/PostEvidence";
 import type { EvidenceItem } from "@/lib/research/types";
-import { cn } from "./cn";
+import { cn } from "@/lib/ui/cn";
 
 /**
  * Text and evidence of one finding on a page that shows several findings.

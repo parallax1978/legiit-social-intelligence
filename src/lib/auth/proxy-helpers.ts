@@ -26,6 +26,18 @@ export function proxyApplies(pathname: string): boolean {
   return !lastSegment.includes(".");
 }
 
+/** Pages that only make sense signed in (the pages check access themselves; this only saves a round trip). */
+const SIGNED_IN_PREFIXES = ["/today", "/welcome", "/research", "/saved", "/watchlists", "/settings", "/referrals"] as const;
+
+/**
+ * Whether a visitor with no session cookie at all can be sent straight to the sign-in page.
+ * `/creators` itself is the signed-in creator tool; `/creators/<handle>` is a public page.
+ */
+export function signInFirst(pathname: string): boolean {
+  if (pathname === "/creators") return true;
+  return SIGNED_IN_PREFIXES.some((prefix) => pathname === prefix || pathname.startsWith(`${prefix}/`));
+}
+
 /** Cookie that carries the referral code from the first visit to the sign-up form. */
 export const REFERRAL_COOKIE = "li_ref";
 export const REFERRAL_COOKIE_MAX_AGE_SECONDS = 60 * 60 * 24 * 30;

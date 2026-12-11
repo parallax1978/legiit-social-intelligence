@@ -236,6 +236,48 @@ function dedupeTexts(items: readonly string[]): string[] {
   return out;
 }
 
+function wordsOf(text: string): Set<string> {
+  return new Set(
+    text
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, " ")
+      .split(" ")
+      .filter((w) => w.length > 2)
+      .map((w) => (w.length > 3 && w.endsWith("s") ? w.slice(0, -1) : w)),
+  );
+}
+
+function similar(a: Set<string>, b: Set<string>): boolean {
+  if (a.size === 0 || b.size === 0) return false;
+  let shared = 0;
+  for (const w of a) if (b.has(w)) shared++;
+  // Mostly the same words, or a short sentence whose words are nearly all in the other one.
+  const smaller = Math.min(a.size, b.size);
+  return shared / (a.size + b.size - shared) >= 0.6 || (smaller >= 4 && shared / smaller >= 0.8);
+}
+
+/**
+ * Limitations: code's caveats first, then the writer's, sentence by sentence, leaving out any sentence
+ * that says again what an earlier one already said (the writer often restates a caveat in its own words).
+ * Pure.
+ */
+export function mergeLimitations(code: readonly string[], written: readonly string[]): string[] {
+  const kept = dedupeTexts(code.map((l) => l.trim()).filter(Boolean));
+  const said = kept.map(wordsOf);
+  for (const line of written) {
+    const sentences = line.split(/(?<=[.!?])\s+(?=[A-Z0-9"“(\[])/).map((s) => s.trim()).filter(Boolean);
+    const fresh: string[] = [];
+    for (const sentence of sentences) {
+      const words = wordsOf(sentence);
+      if (said.some((w) => similar(w, words))) continue;
+      said.push(words);
+      fresh.push(sentence);
+    }
+    if (fresh.length > 0) kept.push(fresh.join(" "));
+  }
+  return dedupeTexts(kept);
+}
+
 /* ------------------------------------------------------------------------------------------------
  * Enforcement
  * ---------------------------------------------------------------------------------------------- */
@@ -396,6 +438,11 @@ export function enforceReport(draft: ReportDraft, ctx: EnforceContext): EnforceO
       continue;
     }
     const evidence = refsOf(t.evidence, t.description).filter(isProof);
+    if (evidence.length === 0) {
+      // Nothing behind it at all: dropped like any unsupported item, not reported as a one-creator trend.
+      drop("no_supporting_evidence");
+      continue;
+    }
     const items = evidence.map((a) => index.get(a)?.item).filter((e): e is EvidenceItem => e !== undefined);
     const prior = ctx.priorTrend?.({ name, postIds: items.map((e) => e.post_id) }) ?? null;
     const verdict = classifyTrend({ posts: items.map(trendPost), now: ctx.now, rules: trendRules, prior });
@@ -508,7 +555,7 @@ export function enforceReport(draft: ReportDraft, ctx: EnforceContext): EnforceO
     creators.push({ handle, why: clean(c.why) || CODE_SENTENCE.creator, evidence });
   }
 
-  const limitations = dedupeTexts([...ctx.caveats, ...extraLimitations, ...draft.limitations.map((l) => clean(l))])
+  const limitations = mergeLimitations([...ctx.caveats, ...extraLimitations], draft.limitations.map((l) => clean(l)))
     .map((l) => clip(l, 240))
     .filter(Boolean)
     .slice(0, 12);

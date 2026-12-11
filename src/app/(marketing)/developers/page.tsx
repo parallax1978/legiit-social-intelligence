@@ -7,7 +7,7 @@ import { Band, PageIntro } from "@/components/marketing/MarketingShell";
 import { Tag } from "@/components/ui/Basics";
 import { buttonClass } from "@/components/ui/Button";
 import { env } from "@/lib/env";
-import { cn } from "@/components/marketing/cn";
+import { cn } from "@/lib/ui/cn";
 
 export const metadata: Metadata = {
   title: "Developers: API, MCP server and browser extension",
