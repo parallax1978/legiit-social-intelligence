@@ -26,6 +26,11 @@ export const DepthSchema = z.object({
   postsPerSearch: int(5, 40),
   /** How many creators may be profiled (baseline check) to verify breakouts. */
   baselineChecks: int(0, 20),
+  /**
+   * How many on-topic posts may be read again one by one to obtain numbers the search did not show.
+   * (Searches often return a post without its view count; a post is never judged on a missing number.)
+   */
+  metricChecks: int(0, 60).default(8),
 });
 export type Depth = z.infer<typeof DepthSchema>;
 
@@ -224,10 +229,10 @@ const BALANCED: Policy = {
   },
   research: {
     defaultDepth: "standard",
-    quick: { maxRounds: 1, firstRoundAngles: 2, refinementAngles: 1, maxTurnsPerSearch: 3, postsPerSearch: 12, baselineChecks: 2 },
-    standard: { maxRounds: 3, firstRoundAngles: 3, refinementAngles: 2, maxTurnsPerSearch: 4, postsPerSearch: 15, baselineChecks: 5 },
-    deep: { maxRounds: 4, firstRoundAngles: 5, refinementAngles: 3, maxTurnsPerSearch: 6, postsPerSearch: 20, baselineChecks: 10 },
-    background: { maxRounds: 2, firstRoundAngles: 3, refinementAngles: 1, maxTurnsPerSearch: 3, postsPerSearch: 12, baselineChecks: 3 },
+    quick: { maxRounds: 1, firstRoundAngles: 2, refinementAngles: 1, maxTurnsPerSearch: 3, postsPerSearch: 12, baselineChecks: 2, metricChecks: 6 },
+    standard: { maxRounds: 3, firstRoundAngles: 3, refinementAngles: 2, maxTurnsPerSearch: 4, postsPerSearch: 15, baselineChecks: 5, metricChecks: 12 },
+    deep: { maxRounds: 4, firstRoundAngles: 5, refinementAngles: 3, maxTurnsPerSearch: 6, postsPerSearch: 20, baselineChecks: 10, metricChecks: 24 },
+    background: { maxRounds: 2, firstRoundAngles: 3, refinementAngles: 1, maxTurnsPerSearch: 3, postsPerSearch: 12, baselineChecks: 3, metricChecks: 8 },
   },
   sources: {
     requireCitations: true,
@@ -288,10 +293,10 @@ const DEEP: Policy = {
   preset: "deep",
   research: {
     defaultDepth: "deep",
-    quick: { maxRounds: 2, firstRoundAngles: 3, refinementAngles: 2, maxTurnsPerSearch: 4, postsPerSearch: 15, baselineChecks: 4 },
-    standard: { maxRounds: 4, firstRoundAngles: 4, refinementAngles: 3, maxTurnsPerSearch: 6, postsPerSearch: 20, baselineChecks: 8 },
-    deep: { maxRounds: 5, firstRoundAngles: 6, refinementAngles: 4, maxTurnsPerSearch: 8, postsPerSearch: 25, baselineChecks: 15 },
-    background: { maxRounds: 3, firstRoundAngles: 4, refinementAngles: 2, maxTurnsPerSearch: 5, postsPerSearch: 15, baselineChecks: 6 },
+    quick: { maxRounds: 2, firstRoundAngles: 3, refinementAngles: 2, maxTurnsPerSearch: 4, postsPerSearch: 15, baselineChecks: 4, metricChecks: 8 },
+    standard: { maxRounds: 4, firstRoundAngles: 4, refinementAngles: 3, maxTurnsPerSearch: 6, postsPerSearch: 20, baselineChecks: 8, metricChecks: 18 },
+    deep: { maxRounds: 5, firstRoundAngles: 6, refinementAngles: 4, maxTurnsPerSearch: 8, postsPerSearch: 25, baselineChecks: 15, metricChecks: 36 },
+    background: { maxRounds: 3, firstRoundAngles: 4, refinementAngles: 2, maxTurnsPerSearch: 5, postsPerSearch: 15, baselineChecks: 6, metricChecks: 12 },
   },
   sources: { ...BALANCED.sources, targetExamples: 10, targetIndependentCreators: 6, patternMinCreators: 3 },
   collection: { lookbackDays: 21, maxPostsPerRun: 800 },
@@ -306,7 +311,7 @@ const GROWTH: Policy = {
   preset: "growth",
   research: {
     ...BALANCED.research,
-    background: { maxRounds: 2, firstRoundAngles: 5, refinementAngles: 2, maxTurnsPerSearch: 4, postsPerSearch: 25, baselineChecks: 6 },
+    background: { maxRounds: 2, firstRoundAngles: 5, refinementAngles: 2, maxTurnsPerSearch: 4, postsPerSearch: 25, baselineChecks: 6, metricChecks: 16 },
   },
   collection: { lookbackDays: 14, maxPostsPerRun: 1000 },
   background: { topicsPerCycle: 8, cycleMinutes: 30, maxConcurrentSweeps: 4, minDemand: 0 },

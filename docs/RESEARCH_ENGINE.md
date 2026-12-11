@@ -74,7 +74,7 @@ research.plan ──► research.search × N ──► research.evaluate ──�
 |---|---|---|---|
 | `research.plan` | `{ runId }` | Brief + first-round angles; resolve the topic; recall the library; reuse equivalent searches | 1 (planner, no search) |
 | `research.search` | `{ runId, searchId }` | One angle: live X search, validation, ingestion | 1 (search) |
-| `research.evaluate` | `{ runId, round, reassess? }` | Relevance, qualification, tally, decision | relevance batches (no search) |
+| `research.evaluate` | `{ runId, round, reassess? }` | Relevance, missing numbers, qualification, tally, decision | relevance batches (no search) + 0–3 post re-reads |
 | `research.baseline` | `{ runId, creatorId }` | A creator's recent posts → account baseline | 0–1 (search, cached) |
 | `research.synthesize` | `{ runId }` | Post analysis, report, enforcement, save, notify | 1–3 (no search) |
 | `research.followup` | `{ messageId }` | Route a follow-up: answer / new research / content | 1–2 (no search) |
@@ -146,16 +146,23 @@ A failed angle does not fail the run; the strategist is told that it failed.
 1. **Relevance** (bulk, no search, cheaper model). Posts are sent as aliases with text only; the model
    returns `{ alias, relevance 0–1, reason, off_topic_kind? }`. It never sees metrics, so popularity
    cannot buy relevance. Below `sources.minRelevance` → `role = 'rejected'`.
-2. **Qualification** — `assessPosts(postIds, topicId)` loads each post's facts, its observations, the
+2. **Missing numbers** — a search often returns a post without its view count. Before anything is
+   judged on reach, on-topic posts whose views are unknown are read again one by one (`fetchPosts`,
+   stored as a new observation with source `thread`), best candidates first, at most
+   `depth.metricChecks` per run. Ids already re-read are kept in `strategy.measured`, so retries and
+   later rounds never pay twice. This step is best effort: if the re-read fails or still shows no
+   numbers, the post simply stays unmeasured (it can support audience insights, never a claim of
+   success) and the report says how many relevant posts had no visible numbers.
+3. **Qualification** — `assessPosts(postIds, topicId)` loads each post's facts, its observations, the
    creator's latest baseline and the topic cohort, and calls `assessPost`. Results are stored on the
    post and snapshotted on `run_posts`.
    Roles on `run_posts`: `example` (Breakout, High performer, Emerging), `discussion`, `rejected`
    (`off_topic`, `low_reach`, `no_text`).
    Topic links (`post_topics`): a background sweep stores every judgement for its topic; customer
    research stores only on-topic posts and never the judge's wording (it could echo a private question).
-3. **Tally** — `tallyEvidence` → `stats`. Per-round arrays in the strategy memory are recomputed from
+4. **Tally** — `tallyEvidence` → `stats`. Per-round arrays in the strategy memory are recomputed from
    the evidence rows each time, so repeating the step gives the same result.
-4. **Decision** — `evaluateSufficiency` (pure, unit-tested):
+5. **Decision** — `evaluateSufficiency` (pure, unit-tested):
 
 | Outcome | When | Next |
 |---|---|---|

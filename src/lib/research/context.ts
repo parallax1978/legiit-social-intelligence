@@ -69,6 +69,12 @@ export const StrategySchema = z.object({
   relevantByRound: z.array(z.number()).default([]),
   /** Baseline checks this run has started so far. */
   baselinesUsed: z.number().int().default(0),
+  /**
+   * Library ids of posts this run has already read again to obtain numbers the search did not show
+   * (successful or not), so that a retry or a later round never pays for the same post twice.
+   * Its length is counted against `depth.metricChecks`.
+   */
+  measured: z.array(z.string()).max(400).default([]),
   /** Why the run stopped searching, when it stopped before its targets were met. */
   stopReason: z.string().nullable().default(null),
   /** post_investigation: the post the customer asked about. */

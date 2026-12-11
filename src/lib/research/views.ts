@@ -116,13 +116,16 @@ export type SessionView = {
   busy: { runId: string | null; messageId: string | null } | null;
 };
 
+/** One daily allowance. `limit` is null when there is no daily limit (operators). */
+export type AllowanceLine = { used: number; limit: number | null };
+
 /** What a customer may still do today. */
 export type AllowanceView = {
-  research: { used: number; limit: number };
-  deepResearch: { used: number; limit: number };
-  followUps: { used: number; limit: number };
-  creatorReports: { used: number; limit: number };
-  drafts: { used: number; limit: number };
+  research: AllowanceLine;
+  deepResearch: AllowanceLine;
+  followUps: AllowanceLine;
+  creatorReports: AllowanceLine;
+  drafts: AllowanceLine;
   /** When the daily counters reset (ISO 8601, UTC midnight). */
   resetsAt: string;
 };
