@@ -219,6 +219,20 @@ function isFatal(error: unknown): boolean {
   return kind === "auth" || kind === "billing";
 }
 
+/** Dropped connections and overload are worth a second and third try; anything else is not. */
+async function withRetry<T>(label: string, work: () => Promise<T>): Promise<T> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await work();
+    } catch (error) {
+      const retryable = (error as { retryable?: unknown } | null)?.retryable === true;
+      if (!retryable || attempt >= 3) throw error;
+      console.log(`${label}: ${describeError(error)} — trying again (${attempt + 1}/3)`);
+      await new Promise((resolve) => setTimeout(resolve, 2000 * attempt));
+    }
+  }
+}
+
 const addDays = (isoDay: string, days: number) => new Date(Date.parse(`${isoDay}T00:00:00Z`) + days * 86_400_000).toISOString().slice(0, 10);
 
 /* ------------------------------------------------------------------------------------------------
@@ -278,7 +292,7 @@ async function runQuestion(niche: string, question: string): Promise<RunResult> 
   let brief: Brief;
   let angles: Angle[];
   try {
-    const plan = await planResearch(ctx, {
+    const plan = await withRetry("plan", () => planResearch(ctx, {
       model: policy.models.planner,
       today,
       question,
@@ -288,7 +302,7 @@ async function runQuestion(niche: string, question: string): Promise<RunResult> 
       previous: null,
       postUrl: null,
       mission: null,
-    });
+    }));
     brief = plan.data.brief;
     angles = plan.data.angles.slice(0, depth.firstRoundAngles);
     result.brief = brief;
@@ -329,16 +343,18 @@ async function runQuestion(niche: string, question: string): Promise<RunResult> 
       const fromDate = angle.from_date ?? addDays(today, -brief.window_days);
       const toDate = angle.to_date ?? today;
       try {
-        const res = await searchPosts(ctx, {
-          model: policy.models.search,
-          today,
-          brief,
-          angle,
-          fromDate,
-          toDate,
-          maxTurns: depth.maxTurnsPerSearch,
-          maxPosts: depth.postsPerSearch,
-        });
+        const res = await withRetry(`search ${angle.key}`, () =>
+          searchPosts(ctx, {
+            model: policy.models.search,
+            today,
+            brief,
+            angle,
+            fromDate,
+            toDate,
+            maxTurns: depth.maxTurnsPerSearch,
+            maxPosts: depth.postsPerSearch,
+          }),
+        );
         const out = res.data;
         stat.costUsd = res.costUsd;
         stat.seconds = Math.round(res.durationMs / 1000);
@@ -377,28 +393,26 @@ async function runQuestion(niche: string, question: string): Promise<RunResult> 
   /* 3. Relevance (text only) -------------------------------------------------------------------- */
   async function judge(): Promise<void> {
     const pending = [...entries.values()].filter((e) => e.relevance === null);
-    for (let i = 0; i < pending.length; i += 40) {
-      const batch = pending.slice(i, i + 40);
-      try {
-        const res = await judgeRelevance(ctx, {
+    for (let i = 0; i < pending.length; i += 20) {
+      const batch = pending.slice(i, i + 20);
+      // Relevance decides everything after it: a batch that cannot be judged stops the run.
+      const res = await withRetry("relevance", () =>
+        judgeRelevance(ctx, {
           model: policy.models.relevance,
           objective: brief.objective,
           topic: brief.topic,
           relevance: brief.relevance,
           posts: batch.map((e, n) => ({ alias: `P${n + 1}`, text: e.post.text.slice(0, 1500) })),
-        });
-        const byAlias = new Map(res.data.judgements.map((j) => [j.alias, j]));
-        batch.forEach((e, n) => {
-          const j = byAlias.get(`P${n + 1}`);
-          if (!j) return;
-          e.relevance = j.relevance;
-          e.relevanceReason = j.reason;
-          e.offTopicKind = j.off_topic_kind;
-        });
-      } catch (error) {
-        log(`relevance batch failed: ${describeError(error)}`);
-        if (isFatal(error)) throw error;
-      }
+        }),
+      );
+      const byAlias = new Map(res.data.judgements.map((j) => [j.alias, j]));
+      batch.forEach((e, n) => {
+        const j = byAlias.get(`P${n + 1}`);
+        if (!j) return;
+        e.relevance = j.relevance;
+        e.relevanceReason = j.reason;
+        e.offTopicKind = j.off_topic_kind;
+      });
     }
   }
 
@@ -418,12 +432,14 @@ async function runQuestion(niche: string, question: string): Promise<RunResult> 
       batch.forEach((e) => filled.add(e.post.platformPostId));
       result.fill.attempted += batch.length;
       try {
-        const res = await fetchPosts(ctx, {
-          model: policy.models.search,
-          today,
-          posts: batch.map((e) => ({ id: e.post.platformPostId, url: e.post.url, handle: e.post.handle })),
-          maxTurns: 3,
-        });
+        const res = await withRetry("re-read", () =>
+          fetchPosts(ctx, {
+            model: policy.models.search,
+            today,
+            posts: batch.map((e) => ({ id: e.post.platformPostId, url: e.post.url, handle: e.post.handle })),
+            maxTurns: 3,
+          }),
+        );
         result.fill.costUsd += res.costUsd;
         if (!res.data.usable) return;
         const checked = validateCandidates(res.data.candidates, { citations: res.data.citations, requireCitations: false, now: new Date() });
@@ -500,7 +516,7 @@ async function runQuestion(niche: string, question: string): Promise<RunResult> 
       };
       baselineStats.push(stat);
       try {
-        const res = await fetchTimeline(ctx, { model: policy.models.search, today, handle, sinceDays: rules.baselineWindowDays, maxPosts: 25, maxTurns: 3 });
+        const res = await withRetry(`history @${handle}`, () => fetchTimeline(ctx, { model: policy.models.search, today, handle, sinceDays: rules.baselineWindowDays, maxPosts: 25, maxTurns: 3 }));
         stat.costUsd = res.costUsd;
         stat.seconds = Math.round(res.durationMs / 1000);
         stat.returned = res.data.candidates.length;
@@ -595,7 +611,7 @@ async function runQuestion(niche: string, question: string): Promise<RunResult> 
       if (creatorsOf(proven) < policy.sources.targetIndependentCreators) gaps.push(`Proven examples come from only ${creatorsOf(proven)} creators; at least ${policy.sources.targetIndependentCreators} are wanted.`);
       const relevant = onTopic();
       try {
-        const next = await planRefinement(ctx, {
+        const next = await withRetry("refine", () => planRefinement(ctx, {
           model: policy.models.planner,
           today,
           brief,
@@ -610,7 +626,7 @@ async function runQuestion(niche: string, question: string): Promise<RunResult> 
             discussions: relevant.filter((e) => e.assessment?.classification === "discussion").length,
           },
           roundsLeft: depth.maxRounds - 1,
-        });
+        }));
         const more = next.data.angles.slice(0, depth.refinementAngles);
         result.refinement = { diagnosis: next.data.diagnosis, stop: next.data.stop, angles: more.length };
         log(`refine: ${next.data.stop ? "stop" : `${more.length} new angles`} — ${next.data.diagnosis.slice(0, 160)}`);
