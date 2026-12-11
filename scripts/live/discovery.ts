@@ -32,6 +32,7 @@ import type { Angle, Brief } from "@/lib/research/types";
 import { DEFAULT_POLICY, depthFor, type DepthName } from "@/lib/settings/policy";
 import {
   fetchPosts,
+  fetchProfile,
   fetchTimeline,
   judgeRelevance,
   planRefinement,
@@ -78,6 +79,9 @@ const outDir = arg("out") || "docs/validation";
 const jsonDir = arg("json") || null;
 const refine = !flag("no-refine");
 
+/** The offline demo provider re-reads a post with placeholder text, so text is only compared on live runs. */
+const DEMO = process.env.INTEL_FAKE_PROVIDER === "1";
+
 const policy = DEFAULT_POLICY;
 const depth = depthFor(policy, depthName);
 const rules = policy.qualification;
@@ -109,6 +113,8 @@ type Entry = {
   relevanceReason: string | null;
   offTopicKind: string | null;
   assessment: Assessment | null;
+  /** Outcome of the confirming re-read by id: null = not re-read. */
+  confirmed: "yes" | "mismatch" | "not_returned" | null;
 };
 type AngleStat = {
   key: string;
@@ -167,7 +173,7 @@ function record(entries: Map<string, Entry>, post: ValidatedPost, source: Source
   const sighting: Sighting = { source, observedAt, metrics: post.metrics, followers: post.authorFollowers };
   let entry = entries.get(post.platformPostId);
   if (!entry) {
-    entry = { post, sightings: [sighting], angles: new Set(), relevance: null, relevanceReason: null, offTopicKind: null, assessment: null };
+    entry = { post, sightings: [sighting], angles: new Set(), relevance: null, relevanceReason: null, offTopicKind: null, assessment: null, confirmed: null };
     entries.set(post.platformPostId, entry);
   } else {
     mergeSighting(entry, sighting, post);
@@ -249,6 +255,8 @@ type RunResult = {
   entries: Entry[];
   baselines: BaselineStat[];
   fill: { attempted: number; returned: number; gainedViews: number; costUsd: number };
+  confirm: { attempted: number; confirmed: number; mismatched: number; notReturned: number; costUsd: number };
+  profiles: { attempted: number; found: number; costUsd: number };
   coverage: { onTopic: number; viewsBeforeFill: number; viewsAfterFill: number; followersKnown: number };
   cohort: Cohort | null;
   refinement: { diagnosis: string; stop: boolean; angles: number } | null;
@@ -274,6 +282,8 @@ async function runQuestion(niche: string, question: string): Promise<RunResult> 
     entries: [],
     baselines: baselineStats,
     fill: { attempted: 0, returned: 0, gainedViews: 0, costUsd: 0 },
+    confirm: { attempted: 0, confirmed: 0, mismatched: 0, notReturned: 0, costUsd: 0 },
+    profiles: { attempted: 0, found: 0, costUsd: 0 },
     coverage: { onTopic: 0, viewsBeforeFill: 0, viewsAfterFill: 0, followersKnown: 0 },
     cohort: null,
     refinement: null,
@@ -312,7 +322,8 @@ async function runQuestion(niche: string, question: string): Promise<RunResult> 
     return finish();
   }
 
-  const onTopic = () => [...entries.values()].filter((e) => (e.relevance ?? 0) >= policy.sources.minRelevance);
+  // A post whose confirming re-read disagreed about its author or text is out, whatever its numbers.
+  const onTopic = () => [...entries.values()].filter((e) => (e.relevance ?? 0) >= policy.sources.minRelevance && e.confirmed !== "mismatch");
 
   /* 2. Search ---------------------------------------------------------------------------------- */
   async function searchRound(round: number, list: Angle[]): Promise<void> {
@@ -516,7 +527,7 @@ async function runQuestion(niche: string, question: string): Promise<RunResult> 
       };
       baselineStats.push(stat);
       try {
-        const res = await withRetry(`history @${handle}`, () => fetchTimeline(ctx, { model: policy.models.search, today, handle, sinceDays: rules.baselineWindowDays, maxPosts: 25, maxTurns: 3 }));
+        const res = await withRetry(`history @${handle}`, () => fetchTimeline(ctx, { model: policy.models.search, today, handle, sinceDays: rules.baselineWindowDays, maxPosts: 20, maxTurns: 5 }));
         stat.costUsd = res.costUsd;
         stat.seconds = Math.round(res.durationMs / 1000);
         stat.returned = res.data.candidates.length;
@@ -529,7 +540,9 @@ async function runQuestion(niche: string, question: string): Promise<RunResult> 
         const own = checked.accepted.filter((p) => p.handle.toLowerCase() === handle);
         stat.accepted = own.length;
         stat.withViews = own.filter((p) => p.metrics.views !== null).length;
-        const profileFollowers = typeof res.data.profile?.followers === "number" ? res.data.profile.followers : null;
+        const profile = res.data.profile;
+        const sameAccount = typeof profile?.handle === "string" && profile.handle.replace(/^@/, "").toLowerCase() === handle;
+        const profileFollowers = sameAccount && typeof profile?.followers === "number" ? profile.followers : null;
         const followers = profileFollowers ?? own.find((p) => p.authorFollowers !== null)?.authorFollowers ?? null;
         stat.followers = followers;
         // Everything we know of this creator: the timeline plus anything the searches returned.
@@ -566,6 +579,97 @@ async function runQuestion(niche: string, question: string): Promise<RunResult> 
     });
   }
 
+  const featured = () =>
+    onTopic()
+      .filter((e) => e.assessment && (isProvenExample(e.assessment) || e.assessment.classification === "emerging"))
+      .sort((a, b) => b.assessment!.score - a.assessment!.score);
+
+  /* 7. Follower counts for the creators of featured posts (posts do not carry them) ---------------- */
+  async function lookUpFollowers(): Promise<void> {
+    const handles = [...new Set(featured().filter((e) => e.post.authorFollowers === null).map((e) => e.post.handle.toLowerCase()))].slice(0, 12);
+    await pool(handles, 4, async (handle) => {
+      result.profiles.attempted++;
+      try {
+        const res = await withRetry(`profile @${handle}`, () => fetchProfile(ctx, { model: policy.models.search, today, handle }));
+        result.profiles.costUsd += res.costUsd;
+        const profile = res.data.profile;
+        const same = typeof profile?.handle === "string" && profile.handle.replace(/^@/, "").toLowerCase() === handle;
+        const followers = same && typeof profile?.followers === "number" ? profile.followers : null;
+        if (followers === null) return;
+        result.profiles.found++;
+        for (const e of entries.values()) if (e.post.handle.toLowerCase() === handle) e.post = { ...e.post, authorFollowers: followers };
+      } catch (error) {
+        log(`profile @${handle} failed: ${describeError(error)}`);
+        if (isFatal(error)) throw error;
+      }
+    });
+    if (handles.length) log(`followers: ${result.profiles.found}/${result.profiles.attempted} creators, $${result.profiles.costUsd.toFixed(4)}`);
+  }
+
+  /* 8. Confirming re-read: featured posts are read once more by id; author and text must agree ------ */
+  const sameText = (a: string, b: string) => {
+    const norm = (t: string) => t.toLowerCase().replace(/https?:\/\/\S+/g, "").replace(/[^\p{L}\p{N}]+/gu, " ").trim().slice(0, 60);
+    const x = norm(a);
+    const y = norm(b);
+    return x.length > 0 && y.length > 0 && (x.startsWith(y.slice(0, 40)) || y.startsWith(x.slice(0, 40)));
+  };
+  /**
+   * The same post read twice shows nearly the same numbers. This matters because text alone cannot
+   * decide: a post that carries an X article comes back from search with its short text and from a
+   * thread fetch with the article's text.
+   */
+  const sameNumbers = (a: Metrics, b: Metrics) => {
+    if (a.likes === null || b.likes === null) return false;
+    const likesClose = Math.abs(a.likes - b.likes) <= Math.max(5, 0.1 * Math.max(a.likes, b.likes));
+    const viewsClose = a.views === null || b.views === null || Math.abs(a.views - b.views) <= Math.max(200, 0.15 * Math.max(a.views, b.views));
+    return likesClose && viewsClose;
+  };
+  async function confirmFeatured(): Promise<void> {
+    const list = featured().filter((e) => e.confirmed === null).slice(0, 8);
+    const batches: Entry[][] = [];
+    for (let i = 0; i < list.length; i += 4) batches.push(list.slice(i, i + 4));
+    await pool(batches, 3, async (batch) => {
+      result.confirm.attempted += batch.length;
+      try {
+        // No handle is passed: the post is fetched by id alone, so a wrong author cannot be echoed back.
+        const res = await withRetry("confirm", () =>
+          fetchPosts(ctx, { model: policy.models.search, today, posts: batch.map((e) => ({ id: e.post.platformPostId, url: e.post.url, handle: null })), maxTurns: 3 }),
+        );
+        result.confirm.costUsd += res.costUsd;
+        const seen = new Map<string, ValidatedPost>();
+        if (res.data.usable) {
+          const checked = validateCandidates(res.data.candidates, { citations: res.data.citations, requireCitations: false, now: new Date() });
+          for (const post of checked.accepted) seen.set(post.platformPostId, post);
+        }
+        for (const e of batch) {
+          const again = seen.get(e.post.platformPostId);
+          if (!again) {
+            e.confirmed = "not_returned";
+            result.confirm.notReturned++;
+          } else if (again.handle.toLowerCase() !== e.post.handle.toLowerCase() || (!DEMO && !sameText(again.text, e.post.text) && !sameNumbers(again.metrics, e.post.metrics))) {
+            e.confirmed = "mismatch";
+            result.confirm.mismatched++;
+            log(`confirm: ${e.post.url} came back as @${again.handle} with different content and was removed`);
+          } else {
+            e.confirmed = "yes";
+            result.confirm.confirmed++;
+            mergeSighting(e, { source: "thread", observedAt: res.data.observedAt, metrics: again.metrics, followers: again.authorFollowers }, again);
+          }
+        }
+      } catch (error) {
+        for (const e of batch) {
+          if (e.confirmed === null) {
+            e.confirmed = "not_returned";
+            result.confirm.notReturned++;
+          }
+        }
+        log(`confirm failed: ${describeError(error)}`);
+        if (isFatal(error)) throw error;
+      }
+    });
+    log(`confirm: ${result.confirm.confirmed} confirmed, ${result.confirm.mismatched} removed, ${result.confirm.notReturned} not returned, $${result.confirm.costUsd.toFixed(4)}`);
+  }
+
   const provenNow = () => onTopic().filter((e) => e.assessment && isProvenExample(e.assessment));
   const creatorsOf = (list: Entry[]) => new Set(list.map((e) => e.post.handle.toLowerCase())).size;
 
@@ -578,7 +682,7 @@ async function runQuestion(niche: string, question: string): Promise<RunResult> 
     await verifyCreators();
     assessAll();
 
-    /* 7. One refinement round when the evidence is thin ------------------------------------------ */
+    /* 9. One refinement round when the evidence is thin ------------------------------------------ */
     const enough = () => provenNow().length >= policy.sources.targetExamples && creatorsOf(provenNow()) >= policy.sources.targetIndependentCreators;
     if (refine && depth.maxRounds > 1 && !enough()) {
       const memory: AngleMemory[] = angleStats.map((s) => {
@@ -643,6 +747,9 @@ async function runQuestion(niche: string, question: string): Promise<RunResult> 
         if (isFatal(error)) throw error;
       }
     }
+    await lookUpFollowers();
+    await confirmFeatured();
+    assessAll();
   } catch (error) {
     result.fatal = describeError(error);
   }
@@ -696,13 +803,15 @@ function postRow(e: Entry, now: Date): string {
   const ageDays = (now.getTime() - e.post.postedAt.getTime()) / 86_400_000;
   const usual = a.facts.baselineMedianViews === null ? "–" : `${n(a.facts.baselineMedianViews)} (${a.facts.baselineSample}, ${a.facts.baselineReliability})`;
   const ratio = a.facts.outlierRatio === null ? "–" : `${a.facts.outlierRatio.toFixed(1)}x`;
-  return `| [@${e.post.handle}](${e.post.url}) | ${n(e.post.authorFollowers)} | ${n(m.views)} | ${n(m.likes)} | ${n(m.reposts)} | ${n(m.replies)} | ${ageDays.toFixed(1)}d | ${usual} | ${ratio} | ${(e.relevance ?? 0).toFixed(2)} | ${cell(e.post.text).slice(0, 110)} |`;
+  const mark = e.confirmed === "yes" ? " ✓" : "";
+  return `| [@${e.post.handle}](${e.post.url})${mark} | ${n(e.post.authorFollowers)} | ${n(m.views)} | ${n(m.likes)} | ${n(m.reposts)} | ${n(m.replies)} | ${ageDays.toFixed(1)}d | ${usual} | ${ratio} | ${(e.relevance ?? 0).toFixed(2)} | ${cell(e.post.text).slice(0, 110)} |`;
 }
 
 function render(r: RunResult): string {
   const now = new Date();
   const L: string[] = [];
-  const relevant = r.entries.filter((e) => (e.relevance ?? 0) >= policy.sources.minRelevance);
+  const removed = r.entries.filter((e) => e.confirmed === "mismatch");
+  const relevant = r.entries.filter((e) => (e.relevance ?? 0) >= policy.sources.minRelevance && e.confirmed !== "mismatch");
   const offTopic = r.entries.filter((e) => e.relevance !== null && e.relevance < policy.sources.minRelevance);
   const byClass = (c: Classification) => relevant.filter((e) => e.assessment?.classification === c).sort((a, b) => b.assessment!.score - a.assessment!.score);
   const proven = relevant.filter((e) => e.assessment && isProvenExample(e.assessment));
@@ -727,7 +836,7 @@ function render(r: RunResult): string {
 
   L.push("## Result in short", "");
   L.push(`- Posts retrieved: ${r.entries.length} · on-topic: ${relevant.length} (${pct(relevant.length, r.entries.length)}) · set aside as off-topic: ${offTopic.length}`);
-  L.push(`- On-topic posts with a view count: ${r.coverage.viewsBeforeFill} straight from search, ${r.coverage.viewsAfterFill} after re-reading (${pct(r.coverage.viewsAfterFill, relevant.length)})`);
+  L.push(`- On-topic posts with a view count: ${r.coverage.viewsAfterFill} of ${relevant.length} (${pct(r.coverage.viewsAfterFill, relevant.length)}); ${r.fill.gainedViews} of them needed a second read to get it`);
   L.push(`- On-topic posts whose author's follower count is known: ${r.coverage.followersKnown} (${pct(r.coverage.followersKnown, relevant.length)})`);
   L.push(`- Classes: ${CLASS_ORDER.map((c) => `${CLASSIFICATION_LABEL[c]} ${byClass(c).length}`).join(" · ")}`);
   L.push(`- Proven examples (breakouts + high performers): ${proven.length} from ${provenCreators.size} creators; ${smallProven.length} from accounts under ${n(rules.smallAccountFollowers)} followers`);
@@ -752,7 +861,7 @@ function render(r: RunResult): string {
   for (const c of CLASS_ORDER) {
     const list = byClass(c);
     if (list.length === 0) continue;
-    L.push(`## ${CLASSIFICATION_LABEL[c]} (${list.length})`, "");
+    L.push(`## ${CLASSIFICATION_LABEL[c]} (${list.length})`, "", "✓ = confirmed by a second read of the post by its id.", "");
     L.push("| Post | Followers | Views | Likes | Reposts | Replies | Age | Creator's usual views (posts, reliability) | vs usual | Relevance | Text |", "|---|---|---|---|---|---|---|---|---|---|---|");
     for (const e of list.slice(0, c === "discussion" || c === "unqualified" ? 8 : 15)) L.push(postRow(e, now));
     L.push("");
@@ -775,6 +884,11 @@ function render(r: RunResult): string {
   L.push("");
   for (const s of r.angles) if (s.ran.length) L.push(`- ${s.key} actually searched: ${s.ran.map((q) => `\`${cell(q)}\``).join(" · ")}`);
   L.push("");
+
+  L.push("## Confirming re-read of featured posts", "");
+  L.push(`- ${r.confirm.attempted} featured posts read again by id: ${r.confirm.confirmed} confirmed (same author, and the same text or the same numbers), ${r.confirm.mismatched} removed for a mismatch, ${r.confirm.notReturned} not returned; cost ${usd(r.confirm.costUsd)}${r.confirm.attempted ? ` (${usd(r.confirm.costUsd / r.confirm.attempted)} per post)` : ""}`);
+  for (const e of removed) L.push(`- Removed: ${e.post.url} was reported as @${e.post.handle} but the re-read disagreed.`);
+  L.push(`- Follower counts looked up for ${r.profiles.attempted} creators of featured posts: ${r.profiles.found} found; cost ${usd(r.profiles.costUsd)}`, "");
 
   L.push("## Re-reading posts for missing numbers", "");
   L.push(`- ${r.fill.attempted} posts re-read, ${r.fill.returned} came back, ${r.fill.gainedViews} gained a view count, cost ${usd(r.fill.costUsd)}${r.fill.attempted ? ` (${usd(r.fill.costUsd / r.fill.attempted)} per post)` : ""}`, "");

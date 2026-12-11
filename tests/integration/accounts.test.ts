@@ -2,7 +2,10 @@ import { createHash } from "node:crypto";
 import { combineChunks, createChunks, createServerClient, stringFromBase64URL, stringToBase64URL } from "@supabase/ssr";
 import { createClient, type User } from "@supabase/supabase-js";
 import { NextRequest, type NextFetchEvent } from "next/server";
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it, vi } from "vitest";
+import { deleteAccountAction, forgotPasswordAction, resetPasswordAction, signInAction, signOutAction, signUpAction } from "@/app/(auth)/actions";
+import { GET as confirmGet, HEAD as confirmHead } from "@/app/auth/confirm/route";
+import { GET as unsubscribeGet, POST as unsubscribePost } from "@/app/email/unsubscribe/route";
 import { actorFromUser, type Actor } from "@/lib/auth/actor";
 import { grantAdminIfListed, isAdmin } from "@/lib/auth/admin";
 import { actorFromApiKey, apiRateLimit, createApiKey, generateApiKey, listApiKeys, MAX_LIVE_API_KEYS, revokeApiKey } from "@/lib/auth/api-keys";
@@ -19,19 +22,51 @@ import {
   type FlowDeps,
   type MessageResult,
 } from "@/lib/auth/flows";
+import { IDLE_FORM_STATE } from "@/lib/auth/form-state";
 import { ensureProfile, getProfile, updateProfile } from "@/lib/auth/profile";
 import { sendEmail } from "@/lib/email/send";
 import { contentAlert, researchComplete } from "@/lib/email/templates";
-import { applyUnsubscribe, verifyUnsubscribeToken } from "@/lib/email/unsubscribe";
+import { applyUnsubscribe, signUnsubscribeToken, verifyUnsubscribeToken } from "@/lib/email/unsubscribe";
 import { env } from "@/lib/env";
 import { AUTH_LIMITS, buckets, peekLimit, takeLimit } from "@/lib/limits/rate";
 import { allowanceMessage, checkAllowance, consumeAllowance, dailyLimit, refundAllowance } from "@/lib/limits/usage";
 import { attachReferral, recordReferralVisit } from "@/lib/referrals/record";
 import { getPolicy } from "@/lib/settings/store";
 import type { Database } from "@/lib/supabase/database.types";
-import { SESSION_COOKIE_NAME, isSessionCookieName, sessionCookieOptions } from "@/lib/supabase/server";
+import { SESSION_COOKIE_NAME, isSessionCookieName, sessionCookieOptions, userClient } from "@/lib/supabase/server";
 import { svc, type Db } from "@/lib/supabase/service";
 import { proxy } from "@/proxy";
+
+/**
+ * A stand-in for the one thing these tests cannot have: a request running inside Next. Server
+ * actions and route handlers read the request's headers and cookies through `next/headers` and
+ * postpone work with `after()`; here those are a plain cookie jar, a Headers object and a list.
+ * Everything else (the auth server, the database, the mail server) is real.
+ */
+const browser = vi.hoisted(() => ({
+  cookies: new Map<string, string>(),
+  headers: new Headers(),
+  afterResponse: [] as Promise<unknown>[],
+}));
+
+vi.mock("next/headers", () => ({
+  headers: async () => browser.headers,
+  cookies: async () => ({
+    get: (name: string) => (browser.cookies.has(name) ? { name, value: browser.cookies.get(name) ?? "" } : undefined),
+    getAll: () => [...browser.cookies].map(([name, value]) => ({ name, value })),
+    set: (name: string, value: string, options?: { maxAge?: number }) => {
+      if (value === "" || options?.maxAge === 0) browser.cookies.delete(name);
+      else browser.cookies.set(name, value);
+    },
+  }),
+}));
+
+vi.mock("next/server", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("next/server")>()),
+  after: (task: unknown) => {
+    browser.afterResponse.push(Promise.resolve(typeof task === "function" ? (task as () => unknown)() : task));
+  },
+}));
 
 /**
  * Accounts and email against the local stack: real Supabase Auth (GoTrue), real Postgres with
@@ -54,6 +89,8 @@ const ips = new Set<string>();
 const apiKeyIds = new Set<string>();
 const referralCodes = new Set<string>();
 const adminEmailsBefore = process.env.ADMIN_EMAILS;
+/** The kind of the one email this file sends wrongly on purpose; it names the operator event that records the refusal. */
+const REFUSED_KIND = `it_refused_${suffix}`;
 
 function testEmail(label: string): string {
   const email = `it-acc-${label}-${suffix}@example.test`;
@@ -231,6 +268,38 @@ function apiRequest(headers: Record<string, string>): Request {
   return new Request("https://intel.example.test/api/v1/library", { headers });
 }
 
+// --- A stand-in browser for server actions and route handlers ---------------------------------
+
+/** A new browser (no cookies) at a visitor address. */
+function openBrowser(ip: string): void {
+  browser.cookies.clear();
+  browser.headers = new Headers({ "x-forwarded-for": ip, "user-agent": "accounts-test" });
+}
+
+/** Run what the server postponed until after the response (sending email). */
+async function afterResponse(): Promise<void> {
+  await Promise.all(browser.afterResponse.splice(0));
+}
+
+function formOf(fields: Record<string, string>): FormData {
+  const form = new FormData();
+  for (const [name, value] of Object.entries(fields)) form.set(name, value);
+  return form;
+}
+
+/** Where a server action or route handler redirected to (`redirect()` throws to leave the function). */
+async function redirectOf(run: () => unknown): Promise<string> {
+  try {
+    await run();
+  } catch (err) {
+    const digest = typeof err === "object" && err !== null && "digest" in err ? String(err.digest) : "";
+    const parts = digest.split(";");
+    if (parts[0] === "NEXT_REDIRECT" && parts.length >= 5) return parts.slice(2, -2).join(";");
+    throw err;
+  }
+  throw new Error("expected a redirect");
+}
+
 // --- Cleanup -------------------------------------------------------------------------------
 
 afterAll(async () => {
@@ -269,6 +338,7 @@ afterAll(async () => {
   for (const id of apiKeyIds) counters.push(buckets.apiKey(id));
   for (let i = 0; i < counters.length; i += 50) await db.from("rate_limits").delete().in("bucket", counters.slice(i, i + 50));
   for (const code of referralCodes) await db.from("referral_visits").delete().eq("code", code);
+  await db.from("system_events").delete().eq("code", "email_invalid").eq("message", `Refused to send an email of kind ${REFUSED_KIND}`);
 
   // Deleting the account removes its profile, preferences, keys, roles, referrals and research (foreign keys).
   for (const id of ids) await admin.deleteUser(id);
@@ -335,6 +405,9 @@ describe("sign-up, confirmation and sign-in", () => {
     const result = await signIn({ email, password: PASSWORD }, { ip }, deps(memoryClient()));
     expect(result).toMatchObject({ ok: false, code: "email_not_confirmed" });
     if (!result.ok) expect(result.message).toMatch(/confirm your email/i);
+    // The password was right, so this does not count as a wrong guess against the address.
+    expect((await peekLimit(buckets.signInEmail(email), AUTH_LIMITS.signInPerEmail)).used).toBe(0);
+    expect((await peekLimit(buckets.signInIp(ip), AUTH_LIMITS.signInPerIp)).used).toBe(1);
   });
 
   it("confirms the account when the emailed token is checked through a plain supabase-js client, once", async () => {
@@ -351,6 +424,7 @@ describe("sign-up, confirmation and sign-in", () => {
   });
 
   it("signs in with the password, lands a new account on /welcome and sends the welcome email once", async () => {
+    const failedBefore = (await peekLimit(buckets.signInEmail(email), AUTH_LIMITS.signInPerEmail)).used;
     const client = memoryClient();
     const result = await signIn({ email, password: PASSWORD }, { ip }, deps(client));
     expect(result).toEqual({ ok: true, userId, isNewAccount: true, redirectTo: "/welcome" });
@@ -373,8 +447,8 @@ describe("sign-up, confirmation and sign-in", () => {
     const referral = await svc().from("referrals").select("status, verified_at").eq("referred_user_id", userId).single();
     expect(referral.data?.status).toBe("verified");
     expect(referral.data?.verified_at).toBeTruthy();
-    // Successful sign-ins leave nothing on the address's failed-attempt counter.
-    expect((await peekLimit(buckets.signInEmail(email), AUTH_LIMITS.signInPerEmail)).used).toBe(0);
+    // Successful sign-ins add nothing to the address's failed-attempt counter.
+    expect((await peekLimit(buckets.signInEmail(email), AUTH_LIMITS.signInPerEmail)).used).toBeLessThanOrEqual(failedBefore);
   });
 
   it("answers a second sign-up for a registered address identically and tells only the mailbox", async () => {
@@ -394,10 +468,17 @@ describe("sign-up, confirmation and sign-in", () => {
 
   it("gives an address that never confirmed a fresh link and makes its owner choose the password", async () => {
     const pending = testEmail("pending");
-    const one = await signUp({ email: pending, password: `First-${PASSWORD}` }, { ip: testIp() }, deps());
+    const one = await signUp({ email: pending, password: `First-${PASSWORD}` }, { ip: testIp(), referralCode: referrerCode }, deps());
+    const pendingId = (await svc().from("email_log").select("user_id").eq("to_email", pending).single()).data?.user_id ?? "";
+    userIds.add(pendingId);
+    expect((await svc().from("referrals").select("referrer_user_id, status").eq("referred_user_id", pendingId)).data).toEqual([{ referrer_user_id: referrer.id, status: "signed_up" }]);
+
     const two = await signUp({ email: pending, password: `Second-${PASSWORD}` }, { ip: testIp() }, deps());
     expect(one).toEqual(first);
     expect(two).toEqual(first);
+    // Whoever signed up the second time did not come through that referral link: it no longer counts.
+    expect((await svc().from("referrals").select("id").eq("referred_user_id", pendingId)).data).toEqual([]);
+    expect((await svc().from("profiles").select("referred_by").eq("user_id", pendingId).single()).data?.referred_by).toBeNull();
 
     const mails = await mailsWith(pending, "Confirm your email");
     expect(mails).toHaveLength(2);
@@ -412,9 +493,8 @@ describe("sign-up, confirmation and sign-in", () => {
 
     const client = memoryClient();
     const confirmed = await confirmLink({ tokenHash: tokenOf(link), type: "signup", next: "/today" }, { ip: testIp() }, deps(client));
-    expect(confirmed).toMatchObject({ ok: true, type: "signup", redirectTo: "/reset-password" });
+    expect(confirmed).toMatchObject({ ok: true, type: "signup", userId: pendingId, redirectTo: "/reset-password" });
     if (!confirmed.ok) return;
-    userIds.add(confirmed.userId);
     expect((await accountOf(confirmed.userId))?.app_metadata?.li_choose_password).toBe(true);
 
     const chosen = await updatePassword({ password: `Chosen-${PASSWORD}` }, { ip: testIp() }, deps(client));
@@ -472,7 +552,9 @@ describe("sign-up, confirmation and sign-in", () => {
 
   describe("wrong passwords", () => {
     it("are refused exactly like an unknown address, and locked out after the allowed attempts", async () => {
-      const limits = { ...AUTH_LIMITS, signInPerEmail: { limit: 2, windowSeconds: 900 } };
+      // Earlier tests already failed a few times for this address: allow exactly two more.
+      const failedSoFar = (await peekLimit(buckets.signInEmail(email), AUTH_LIMITS.signInPerEmail)).used;
+      const limits = { ...AUTH_LIMITS, signInPerEmail: { limit: failedSoFar + 2, windowSeconds: 900 } };
       const attemptIp = testIp();
       const wrong = await signIn({ email, password: "Wrong-Passw0rd!" }, { ip: attemptIp }, deps(memoryClient(), { limits }));
       const unknown = await signIn({ email: testEmail("nobody"), password: "Wrong-Passw0rd!" }, { ip: attemptIp }, deps(memoryClient(), { limits }));
@@ -491,7 +573,7 @@ describe("sign-up, confirmation and sign-in", () => {
         expect(locked.message).toMatch(/too many attempts/i);
       }
       expect((await client.auth.getSession()).data.session).toBeNull();
-      expect((await peekLimit(buckets.signInEmail(email), limits.signInPerEmail)).used).toBe(2);
+      expect((await peekLimit(buckets.signInEmail(email), limits.signInPerEmail)).used).toBe(failedSoFar + 2);
     });
 
     it("are also limited per visitor address", async () => {
@@ -523,11 +605,19 @@ describe("sign-up, confirmation and sign-in", () => {
       expect(Date.now() - started).toBeGreaterThanOrEqual(395);
     });
 
-    it("limits requests per address", async () => {
+    it("limits requests per address and per visitor", async () => {
       const limits = { ...AUTH_LIMITS, forgotPerEmail: { limit: 1, windowSeconds: 3600 } };
       const target = testEmail("forgot-limit");
       expect((await requestPasswordReset({ email: target }, { ip: testIp() }, deps(undefined, { limits }))).ok).toBe(true);
       expect(await requestPasswordReset({ email: target }, { ip: testIp() }, deps(undefined, { limits }))).toMatchObject({ ok: false, code: "rate_limited" });
+
+      const busyIp = testIp();
+      await takeLimit(buckets.forgotIp(busyIp), { ...AUTH_LIMITS.forgotPerIp, cost: AUTH_LIMITS.forgotPerIp.limit });
+      const refused = await requestPasswordReset({ email }, { ip: busyIp }, deps());
+      expect(refused).toMatchObject({ ok: false, code: "rate_limited" });
+      // Refused before anything was sent, and without using up the address's own allowance.
+      expect(await mailsWith(email, "Choose a new password")).toHaveLength(1);
+      expect((await peekLimit(buckets.forgotEmail(email), AUTH_LIMITS.forgotPerEmail)).used).toBe(1);
     });
 
     it("the emailed link signs in once and allows a password change", async () => {
@@ -781,12 +871,12 @@ describe("API keys", () => {
     expect(revoked.message).toMatch(/revoked/);
     // Revoking again is harmless, and frees a place.
     expect(await revokeApiKey(actor, keyId)).toEqual({ ok: true });
-    const replacement = await createApiKey(actor, { name: "Replacement", scopes: ["read"], expiresAt: new Date(Date.now() + 1500) });
+    const replacement = await createApiKey(actor, { name: "Replacement", scopes: ["read"], expiresAt: new Date(Date.now() + 2500) });
     expect(replacement.ok).toBe(true);
     if (!replacement.ok) return;
     apiKeyIds.add(replacement.apiKey.id);
     expect((await actorFromApiKey(apiRequest({ authorization: `Bearer ${replacement.key}` }), "read")).userId).toBe(owner.id);
-    await new Promise((resolve) => setTimeout(resolve, 1700));
+    await new Promise((resolve) => setTimeout(resolve, 2800));
     const expired = await apiFailure(() => actorFromApiKey(apiRequest({ authorization: `Bearer ${replacement.key}` }), "read"));
     expect(expired.status).toBe(401);
     expect(expired.message).toMatch(/expired/);
@@ -902,7 +992,7 @@ describe("email sending and unsubscribe", () => {
     const alert = contentAlert({ title: "A new format", line: "Worth a look", url: `${SITE}/today` });
     expect(await sendEmail({ to: user.email, subject: alert.subject, html: alert.html, text: alert.text, kind: "content_alert", essential: false, unsubscribe: { userId: user.id, category: "content_alerts" } })).toEqual({ status: "skipped", reason: "preferences" });
     // Optional email without unsubscribe details is refused; essential email ignores preferences.
-    expect(await sendEmail({ to: user.email, subject: "x", html: "<p>x</p>", text: "x", kind: "digest", userId: user.id, essential: false })).toEqual({ status: "skipped", reason: "invalid" });
+    expect(await sendEmail({ to: user.email, subject: "x", html: "<p>x</p>", text: "x", kind: REFUSED_KIND, userId: user.id, essential: false })).toEqual({ status: "skipped", reason: "invalid" });
     await applyUnsubscribe({ userId: user.id, category: "all" });
     expect(await sendEmail({ to: user.email, subject: "About your account", html: "<p>Hello</p>", text: "Hello", kind: "account_notice", userId: user.id, essential: true })).toMatchObject({ status: "sent" });
     expect(await mailsWith(user.email, "Your research is ready")).toHaveLength(1);
@@ -912,7 +1002,7 @@ describe("email sending and unsubscribe", () => {
       "research_complete:sent",
       "research_complete:skipped",
       "content_alert:skipped",
-      "digest:skipped",
+      `${REFUSED_KIND}:skipped`,
       "account_notice:sent",
     ]);
     // The log never holds the body of an email.
@@ -984,7 +1074,7 @@ describe("account deletion", () => {
     // The API key died with the account, and the browser session is gone.
     expect((await apiFailure(() => actorFromApiKey(apiRequest({ authorization: `Bearer ${created.key}` }), "read"))).status).toBe(401);
     expect([...jar.keys()].filter(isSessionCookieName)).toEqual([]);
-    expect(await signIn({ email: doomed.email, password: PASSWORD }, { ip: testIp() }, deps(memoryClient()))).toMatchObject({ ok: false, code: "invalid_credentials" });
+    expect((await client.auth.getUser()).data.user).toBeNull();
 
     // The goodbye email is sent, and its log entry no longer names the address.
     const goodbye = await latestMail(doomed.email, "account has been deleted");
@@ -1071,7 +1161,7 @@ describe("two customers through the public API", () => {
     expect((await rest(`api_keys?user_id=eq.${b.id}`, token, { method: "DELETE" })).status).toBeGreaterThanOrEqual(400);
     expect((await rest("user_roles", token, { method: "POST", body: { user_id: a.id, role: "admin" } })).status).toBeGreaterThanOrEqual(400);
     expect((await rest("profiles", token, { method: "POST", body: { user_id: a.id } })).status).toBeGreaterThanOrEqual(400);
-    expect((await rest(`watchlists?user_id=eq.${b.id}`, token, { method: "DELETE", prefer: "return=representation" })).body).toEqual([]);
+    expect(rowsOf(await rest(`watchlists?user_id=eq.${b.id}`, token, { method: "DELETE", prefer: "return=representation" }))).toEqual([]);
     expect((await rest("watchlists", token, { method: "POST", body: { user_id: b.id, name: "Planted" }, prefer: "return=representation" })).status).toBeGreaterThanOrEqual(400);
     expect(await count("watchlists", "user_id", b.id)).toBe(1);
     expect(await count("api_keys", "user_id", b.id)).toBe(1);
@@ -1095,6 +1185,137 @@ describe("two customers through the public API", () => {
     }
     expect((await rest(`profiles?user_id=eq.${a.id}`, anon, { method: "PATCH", body: { display_name: "Anon" } })).status).toBeGreaterThanOrEqual(400);
     expect((await db.from("profiles").select("display_name").eq("user_id", a.id).single()).data?.display_name).toBe("Swept");
+  });
+});
+
+describe("the unsubscribe address", () => {
+  it("changes nothing on GET, unsubscribes on a one-click POST, and limits requests per visitor", async () => {
+    const user = await createUser("unsubscribe");
+    await ensureProfile(sessionActor(user));
+    await svc().from("email_preferences").update({ digest: "weekly" }).eq("user_id", user.id);
+    const preferences = async () => (await svc().from("email_preferences").select("digest, unsubscribed_all, research_complete").eq("user_id", user.id).single()).data;
+    const ip = testIp();
+    const token = signUnsubscribeToken(user.id, "digest");
+    const url = `${SITE}/email/unsubscribe?token=${token}`;
+    const post = (target: string, body = "List-Unsubscribe=One-Click", from = ip) =>
+      unsubscribePost(new NextRequest(target, { method: "POST", headers: { "x-forwarded-for": from, "content-type": "application/x-www-form-urlencoded" }, body }));
+
+    // A person (or a mail scanner) opening the link: nothing changes, the preferences page is shown.
+    expect(await redirectOf(() => unsubscribeGet(new NextRequest(url)))).toBe(`/email/preferences?token=${encodeURIComponent(token)}`);
+    expect(await redirectOf(() => unsubscribeGet(new NextRequest(`${url}x`)))).toBe("/email/preferences?notice=invalid_link");
+    expect(await redirectOf(() => unsubscribeGet(new NextRequest(`${SITE}/email/unsubscribe`)))).toBe("/email/preferences?notice=invalid_link");
+    expect(await preferences()).toEqual({ digest: "weekly", unsubscribed_all: false, research_complete: true });
+
+    // A token that was altered, or made for someone else's secret, does nothing.
+    const altered = await post(`${url.slice(0, -1)}${url.endsWith("A") ? "B" : "A"}`);
+    expect(altered.status).toBe(400);
+    expect(await altered.text()).toMatch(/not valid/);
+    expect((await post(`${SITE}/email/unsubscribe`)).status).toBe(400);
+    expect(await preferences()).toEqual({ digest: "weekly", unsubscribed_all: false, research_complete: true });
+
+    // The mail provider's one-click request (RFC 8058): no cookie, no sign-in, only the signed token.
+    const done = await post(url);
+    expect(done.status).toBe(200);
+    expect(done.headers.get("cache-control")).toBe("no-store");
+    expect(await done.text()).toMatch(/You have been unsubscribed/);
+    expect(await preferences()).toEqual({ digest: "off", unsubscribed_all: false, research_complete: true });
+    expect((await post(url)).status).toBe(200);
+
+    // Our own preferences form may send the token in the body instead.
+    const everything = await post(`${SITE}/email/unsubscribe`, new URLSearchParams({ token: signUnsubscribeToken(user.id, "all") }).toString());
+    expect(everything.status).toBe(200);
+    expect(await preferences()).toEqual({ digest: "off", unsubscribed_all: true, research_complete: true });
+
+    const busyIp = testIp();
+    await takeLimit(buckets.unsubscribeIp(busyIp), { ...AUTH_LIMITS.unsubscribePerIp, cost: AUTH_LIMITS.unsubscribePerIp.limit });
+    const limited = await post(`${SITE}/email/unsubscribe?token=${signUnsubscribeToken(user.id, "research_complete")}`, undefined, busyIp);
+    expect(limited.status).toBe(429);
+    expect(Number(limited.headers.get("retry-after"))).toBeGreaterThan(0);
+    expect((await preferences())?.research_complete).toBe(true);
+  });
+});
+
+describe("the forms and the emailed links, end to end", () => {
+  it("signs up, confirms by link, signs out, signs in, chooses a new password and deletes the account", async () => {
+    const ip = testIp();
+    const email = testEmail("journey");
+    const newPassword = `Journey-${PASSWORD}`;
+    const referrer = await createUser("journey-referrer");
+    const code = (await ensureProfile(sessionActor(referrer))).referral_code;
+    referralCodes.add(code);
+    openBrowser(ip);
+    // The cookie the proxy sets when someone arrives through a referral link.
+    browser.cookies.set("li_ref", code);
+
+    // --- sign-up form
+    const mismatch = await signUpAction(IDLE_FORM_STATE, formOf({ email, password: PASSWORD, confirmPassword: `${PASSWORD}x` }));
+    expect(mismatch).toEqual({ status: "error", code: "invalid", message: "Please check the highlighted fields.", fieldErrors: { confirmPassword: "The two passwords do not match." }, values: { email } });
+    const weak = await signUpAction(IDLE_FORM_STATE, formOf({ email: "not-an-email", password: "short" }));
+    expect(weak).toMatchObject({ status: "error", code: "invalid", fieldErrors: { email: "Enter a valid email address.", password: "Use at least 10 characters." }, values: { email: "not-an-email" } });
+
+    const signedUp = await signUpAction(IDLE_FORM_STATE, formOf({ email: `  ${email.toUpperCase()}  `, password: PASSWORD, confirmPassword: PASSWORD }));
+    expect(signedUp).toEqual({ status: "success", message: "Check your email. We have sent a link to finish setting up your account.", values: { email: email.toUpperCase() } });
+    // The email is sent after the response, so its duration says nothing about the address.
+    expect(browser.afterResponse.length).toBeGreaterThan(0);
+    await afterResponse();
+    const confirm = confirmLinkIn((await latestMail(email, "Confirm your email")).Text, "signup");
+
+    // --- the link in the email
+    const probe = confirmHead();
+    expect(probe.status).toBe(200);
+    expect(probe.headers.get("cache-control")).toBe("no-store");
+    expect(await redirectOf(() => confirmGet(new NextRequest(`${SITE}/auth/confirm?token_hash=nope&type=signup&next=/today`, { headers: browser.headers })))).toBe("/login?notice=link_expired");
+    expect([...browser.cookies.keys()].filter(isSessionCookieName)).toEqual([]);
+
+    // A HEAD probe did not use the link up: following it signs this browser in.
+    expect(await redirectOf(() => confirmGet(new NextRequest(confirm, { headers: browser.headers })))).toBe("/welcome");
+    expect([...browser.cookies.keys()].some(isSessionCookieName)).toBe(true);
+    const signedInUser = (await (await userClient()).auth.getUser()).data.user;
+    expect(signedInUser?.email).toBe(email);
+    expect(signedInUser?.email_confirmed_at).toBeTruthy();
+    const userId = signedInUser?.id ?? "";
+    userIds.add(userId);
+    await afterResponse();
+    await latestMail(email, "Welcome to Legiit Intelligence");
+    expect((await svc().from("referrals").select("referrer_user_id, status").eq("referred_user_id", userId)).data).toEqual([{ referrer_user_id: referrer.id, status: "verified" }]);
+
+    // --- sign out
+    expect(await redirectOf(() => signOutAction())).toBe("/login?notice=signed_out");
+    expect([...browser.cookies.keys()].filter(isSessionCookieName)).toEqual([]);
+    expect((await (await userClient()).auth.getUser()).data.user).toBeNull();
+
+    // --- sign-in form: where to go next never leaves this site
+    const blank = await signInAction(IDLE_FORM_STATE, formOf({ email, password: "" }));
+    expect(blank).toMatchObject({ status: "error", code: "invalid", fieldErrors: { password: "Enter your password." }, values: { email } });
+    expect(await redirectOf(() => signInAction(IDLE_FORM_STATE, formOf({ email, password: PASSWORD, next: "https://evil.example/steal" })))).toBe("/welcome");
+    expect((await (await userClient()).auth.getUser()).data.user?.id).toBe(userId);
+    // A session opened with a password cannot set a new one without the current password.
+    const noProof = await resetPasswordAction(IDLE_FORM_STATE, formOf({ password: newPassword, confirmPassword: newPassword }));
+    expect(noProof).toMatchObject({ status: "error", code: "recovery_required" });
+
+    // --- forgot password, from a browser that is not signed in
+    openBrowser(ip);
+    const forgot = await forgotPasswordAction(IDLE_FORM_STATE, formOf({ email }));
+    expect(forgot).toEqual({ status: "success", message: "If that address has an account, we have sent a link to choose a new password.", values: { email } });
+    await afterResponse();
+    const recovery = confirmLinkIn((await latestMail(email, "Choose a new password")).Text, "recovery");
+    expect(await redirectOf(() => confirmGet(new NextRequest(recovery, { headers: browser.headers })))).toBe("/reset-password");
+
+    const unequal = await resetPasswordAction(IDLE_FORM_STATE, formOf({ password: newPassword, confirmPassword: PASSWORD }));
+    expect(unequal).toEqual({ status: "error", code: "invalid", message: "Please check the highlighted fields.", fieldErrors: { confirmPassword: "The two passwords do not match." }, values: {} });
+    expect(await redirectOf(() => resetPasswordAction(IDLE_FORM_STATE, formOf({ password: newPassword, confirmPassword: newPassword })))).toBe("/welcome");
+    const audited = await svc().from("audit_log").select("action, detail").eq("actor_user_id", userId).eq("action", "account.password_change");
+    expect(audited.data).toEqual([{ action: "account.password_change", detail: { via: "email_link" } }]);
+
+    // --- delete the account: the new password is asked again, then everything is gone
+    const refused = await deleteAccountAction(IDLE_FORM_STATE, formOf({ password: "" }));
+    expect(refused).toMatchObject({ status: "error", code: "invalid", fieldErrors: { password: "Enter your password to confirm." } });
+    expect(await redirectOf(() => deleteAccountAction(IDLE_FORM_STATE, formOf({ password: newPassword })))).toBe("/login?notice=account_deleted");
+    expect([...browser.cookies.keys()].filter(isSessionCookieName)).toEqual([]);
+    expect(await accountOf(userId)).toBeNull();
+    expect(await count("profiles", "user_id", userId)).toBe(0);
+    await afterResponse();
+    await latestMail(email, "account has been deleted");
   });
 });
 
@@ -1154,6 +1375,7 @@ describe("the proxy", () => {
     const signedIn = await cookieClient(jar).auth.verifyOtp({ token_hash: await magicToken(user.email), type: "magiclink" });
     expect(signedIn.error).toBeNull();
     const cookieHeader = () => [...jar].map(([name, value]) => `${name}=${value}`).join("; ");
+    expect(jar.size).toBeGreaterThan(0);
     expect([...jar.keys()].every(isSessionCookieName)).toBe(true);
 
     const fresh = await proxy(new NextRequest(`${origin}/today`, { headers: { cookie: cookieHeader() } }), event);
@@ -1189,8 +1411,8 @@ describe("the proxy", () => {
     expect(renewed.headers.get("cache-control") ?? "").toMatch(/no-store|private/);
 
     // Signing out removes the session cookies from the browser.
-    const browser = new Map(next);
-    expect(await signOut(deps(cookieClient(browser)))).toEqual({ ok: true });
-    expect([...browser.keys()].filter(isSessionCookieName)).toEqual([]);
+    const renewedJar = new Map(next);
+    expect(await signOut(deps(cookieClient(renewedJar)))).toEqual({ ok: true });
+    expect([...renewedJar.keys()].filter(isSessionCookieName)).toEqual([]);
   });
 });

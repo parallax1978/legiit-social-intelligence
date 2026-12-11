@@ -612,9 +612,13 @@ export const grokProvider: ResearchProvider = {
       prompt: timelinePrompt({ handle, fromDate, maxPosts, today }),
       output: timelineOutput(maxPosts),
       // The window ends today, so today's posts are included.
-      tool: searchTool({ fromDate, toDate: today, allow: [handle] }),
+      // The tool is deliberately NOT limited to the account: that restriction silently disables user
+      // search, which is the only source of the follower count (verified live, docs/validation/README.md).
+      // The query names the account instead, and only the account's own posts are kept.
+      tool: searchTool({ fromDate, toDate: today }),
       maxTurns: input.maxTurns,
       fingerprint: fingerprint("baseline", { handle: handle.toLowerCase(), from: fromDate, to: today, max: maxPosts }),
+      keep: (candidate) => normalizeHandle(candidate.handle)?.toLowerCase() === handle.toLowerCase(),
     });
   },
 
@@ -649,7 +653,9 @@ export const grokProvider: ResearchProvider = {
       ...spec,
       prompt: profilePrompt({ handle, today: utcToday(input.today) }),
       output: profileOutput(),
-      tool: searchTool({ allow: [handle] }),
+      // Not limited to the account, for the same reason as the timeline: user search returns nothing
+      // when the tool is restricted to a handle.
+      tool: searchTool({}),
       maxTurns: 2,
       fingerprint: fingerprint("profile", { handle: handle.toLowerCase() }),
     });

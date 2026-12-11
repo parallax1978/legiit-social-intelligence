@@ -477,6 +477,19 @@ export async function signUp(input: unknown, meta: RequestMeta, deps: Partial<Fl
 // Sign in and out
 // ---------------------------------------------------------------------------------------------
 
+/** Give back the attempt that was counted for this address: only wrong guesses count against it. */
+async function forgiveAttempt(email: string, counted: LimitResult, d: FlowDeps): Promise<void> {
+  try {
+    const bucket = buckets.signInEmail(email);
+    const back = await takeLimit(bucket, { ...d.limits.signInPerEmail, cost: -1 });
+    // The attempt was counted in a window that has ended since, so there was nothing to give back
+    // in this one: undo, or the address would start the new window with an attempt to spare.
+    if (back.resetAt.getTime() !== counted.resetAt.getTime()) await takeLimit(bucket, { ...d.limits.signInPerEmail, cost: 1 });
+  } catch {
+    // The counter resets by itself.
+  }
+}
+
 /**
  * Sign in with email and password on the cookie-bound client. A wrong password, an unknown
  * address and a blocked account all give the same answer.
@@ -500,7 +513,8 @@ export async function signIn(input: unknown, meta: RequestMeta, deps: Partial<Fl
       await settle(startedAt, d.minDurationMs.other);
       if (!error) return fail("unavailable", TRY_AGAIN);
       if (error.code === "email_not_confirmed") {
-        // Only reached with the right password, so it tells a stranger nothing.
+        // Only reached with the right password: it tells a stranger nothing, and it was not a wrong guess.
+        await forgiveAttempt(email, perEmail, d);
         return fail("email_not_confirmed", "Please confirm your email address first. We can send the confirmation email again.");
       }
       if (error.status === 429) return fail("rate_limited", "Too many attempts. Please wait a few minutes and try again.");
@@ -509,11 +523,7 @@ export async function signIn(input: unknown, meta: RequestMeta, deps: Partial<Fl
     }
 
     // Only failed attempts count against the address. The per-visitor count is never given back.
-    try {
-      await takeLimit(buckets.signInEmail(email), { ...d.limits.signInPerEmail, cost: -1 });
-    } catch {
-      // The counter resets by itself.
-    }
+    await forgiveAttempt(email, perEmail, d);
     const signedIn = await completeSignIn(db, data.user, next, d);
     return { ok: true, ...signedIn };
   } catch (err) {

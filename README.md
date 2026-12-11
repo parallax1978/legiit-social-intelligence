@@ -1,36 +1,35 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# Legiit Intelligence
 
-## Getting Started
+Social media intelligence for X: finds genuinely successful content, explains why it worked and turns it into
+original content ideas. Next.js and TypeScript on Vercel, Supabase for data and sign-in, xAI Grok with native
+X search for all research, Resend for email.
 
-First, run the development server:
+**Start here:** [`docs/HANDOVER.md`](docs/HANDOVER.md), then [`docs/CHECKLIST.md`](docs/CHECKLIST.md).
+
+| Document | What it holds |
+|---|---|
+| `docs/HANDOVER.md` | State of the build, rules, outstanding issues, remaining tasks and decisions |
+| `docs/CHECKLIST.md` | Implementation checklist with the status of every part |
+| `docs/ARCHITECTURE.md` | Master architecture |
+| `docs/RESEARCH_ENGINE.md`, `docs/BACKGROUND_AGENTS.md`, `docs/INTERFACES.md`, `docs/DESIGN_SYSTEM.md` | Detailed designs and contracts |
+| `docs/validation/` | Live validation of discovery with real Grok searches, with measured costs |
+| `docs/build/phase2/` | File-level build instructions for the parts not built yet |
+| `docs/build/reports/` | Build reports per layer and the accounts security review |
+| `docs/notes/` | Verified notes on xAI, Next.js, Supabase, Vercel and the previous app |
+
+## Commands
 
 ```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
+npm run check
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+Type-check, lint and unit tests.
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+```bash
+npm run test:integration
+```
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+Integration tests against the local Supabase stack (`npx supabase start` first; run suites one at a time).
 
-## Learn More
-
-To learn more about Next.js, take a look at the following resources:
-
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
-
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
-
-## Deploy on Vercel
-
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
-
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+Settings are listed in `.env.example`. Every one is optional at build time; a missing one only disables the
+feature that needs it.

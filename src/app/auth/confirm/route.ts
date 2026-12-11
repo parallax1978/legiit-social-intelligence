@@ -1,5 +1,5 @@
 import { redirect } from "next/navigation";
-import type { NextRequest } from "next/server";
+import { after, type NextRequest } from "next/server";
 import { confirmLink } from "@/lib/auth/flows";
 import { clientIp } from "@/lib/limits/rate";
 
@@ -18,8 +18,13 @@ export async function GET(request: NextRequest) {
   const input = { tokenHash: params.get("token_hash"), type: params.get("type"), next: params.get("next") };
   const meta = { ip: clientIp(request.headers), userAgent: request.headers.get("user-agent") };
 
-  // Never throws: every failure becomes the "link expired" destination.
-  const result = await confirmLink(input, meta);
+  // Never throws: every failure becomes the "link expired" destination. The welcome email of a
+  // first sign-in is sent after the response, so the redirect does not wait for the mail service.
+  const result = await confirmLink(input, meta, {
+    defer: (task) => {
+      after(task);
+    },
+  });
 
   // 307 with a relative Location; the session cookies written above travel with it.
   redirect(result.redirectTo);

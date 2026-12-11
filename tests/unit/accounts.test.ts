@@ -432,7 +432,7 @@ describe("email transport", () => {
   it("posts to Resend with the key in a header and an idempotency key, and never repeats the key", async () => {
     vi.stubEnv("EMAIL_TRANSPORT", "");
     vi.stubEnv("RESEND_API_KEY", "re_unit_test_key");
-    const fetchMock = vi.fn(async (_url: string | URL | Request, _init?: RequestInit) => new Response(JSON.stringify({ id: "msg_1" }), { status: 200 }));
+    const fetchMock = vi.fn<typeof fetch>(async () => new Response(JSON.stringify({ id: "msg_1" }), { status: 200 }));
     vi.stubGlobal("fetch", fetchMock);
 
     const sent = await deliver({ ...message, dedupeKey: "digest:2026-01-01", headers: { "List-Unsubscribe": "<https://intel.example.test/u>" } });
@@ -465,7 +465,7 @@ describe("email transport", () => {
     vi.stubEnv("EMAIL_TRANSPORT", "mailpit");
     vi.stubEnv("MAILPIT_URL", "http://mailpit.example.test:8025");
     vi.stubEnv("EMAIL_FROM", "Legiit Intelligence <hello@example.test>");
-    const fetchMock = vi.fn(async (_url: string | URL | Request, _init?: RequestInit) => new Response(JSON.stringify({ ID: "abc" }), { status: 200 }));
+    const fetchMock = vi.fn<typeof fetch>(async () => new Response(JSON.stringify({ ID: "abc" }), { status: 200 }));
     vi.stubGlobal("fetch", fetchMock);
     const sent = await deliver(message);
     expect(sent).toEqual({ status: "sent", transport: "mailpit", messageId: "abc" });

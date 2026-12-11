@@ -12,10 +12,16 @@ import "server-only";
  *   - Every subject has the same cast of accounts, named `demo_<subject>_<name>`: three large ones,
  *     four mid-sized ones, five small ones, a few ordinary people and two that only look related.
  *   - An account's follower count and its usual reach follow from its handle alone, so a search
- *     today and a timeline tomorrow agree about who the account is.
+ *     today and a timeline tomorrow agree about who the account is. As with the real search tool,
+ *     a post never shows its author's follower count: only the profile that comes with a timeline
+ *     or profile request does.
  *   - A post id is a valid X post id whose encoded publish time lies inside the requested window.
  *     Its low bits carry what kind of post it is, so the same post has the same numbers whenever
  *     and however it is read again.
+ *   - A post that is read again comes back as the post that was shown: the same author and the
+ *     same text, whatever the request claims about it. What was shown is remembered in memory, so
+ *     this holds for the life of the process; after a restart the numbers still agree, and the
+ *     text is a short stand-in.
  *   - A search returns a realistic mix: a few posts far above their author's usual, strong posts
  *     from large accounts, young posts, many ordinary ones, a few off-topic look-alikes and some
  *     posts without a view count.
@@ -85,10 +91,25 @@ const PUBLISH_MARGIN_MS = 10 * 60_000;
 let latencyOn = true;
 let clock: () => Date = () => new Date();
 
-/** Test hook: switch the simulated delay off and/or pin the clock. Call without arguments to restore the defaults. */
+/**
+ * The posts this process has already shown, by id: who wrote each one and what it says.
+ *
+ * On X a post that is read again is the same post — same author, same text — whatever the reader
+ * believes about it. A post's text here depends on the search that found it, which its id alone
+ * cannot give back, so what was shown is remembered. The record lives in memory only and is
+ * bounded; a post this process never showed is answered from the request alone (see buildPosts).
+ */
+const shown = new Map<string, { handle: string; text: string; language: string }>();
+const SHOWN_LIMIT = 20_000;
+
+/**
+ * Test hook: switch the simulated delay off and/or pin the clock. Call without arguments to restore
+ * the defaults and start a fresh world in which no post has been shown yet.
+ */
 export function configureFake(options: { latency?: boolean; now?: (() => Date) | null } = {}): void {
   latencyOn = options.latency ?? true;
   clock = options.now ?? (() => new Date());
+  if (options.latency === undefined && options.now === undefined) shown.clear();
 }
 
 /* ------------------------------------------------------------------------------------------------
@@ -227,12 +248,18 @@ const AUDIENCE = ["ray", "sam", "tia", "uma", "vic", "wes"] as const;
 /** Accounts whose posts share words with the subject but are about something else. */
 const LOOKALIKES = ["ozz", "pip"] as const;
 
-const SIZES: Record<Size, { followers: [number, number]; views: [number, number] }> = {
-  large: { followers: [150_000, 600_000], views: [16_000, 50_000] },
-  medium: { followers: [12_000, 80_000], views: [2_000, 6_000] },
-  // Small enough that a post seen by a little more than twice the followers stays an early signal.
-  small: { followers: [600, 4_200], views: [300, 900] },
-  tiny: { followers: [60, 500], views: [80, 260] },
+/**
+ * How big the accounts of each size are, and what a normal post of theirs reaches: a range of
+ * views, or (for small accounts) a share of the follower count.
+ */
+const SIZES: Record<Size, { followers: [number, number]; usual: { views: [number, number] } | { perFollower: [number, number] } }> = {
+  large: { followers: [150_000, 600_000], usual: { views: [16_000, 50_000] } },
+  medium: { followers: [12_000, 80_000], usual: { views: [2_000, 6_000] } },
+  // A small account's posts usually reach about as many people as follow it. A young post seen by
+  // a little more than twice the followers is then an early signal — well above normal, yet short
+  // of a breakout — which shows once the account's profile (its follower count) has been read.
+  small: { followers: [600, 4_200], usual: { perFollower: [1.0, 1.2] } },
+  tiny: { followers: [60, 500], usual: { views: [80, 260] } },
 };
 
 /** Everything about an account follows from its handle. */
@@ -249,11 +276,16 @@ function accountFor(handle: string): Account {
     size = roll < 0.5 ? "small" : roll < 0.85 ? "medium" : "large";
   }
   const range = SIZES[size];
+  const followers = Math.round(between(range.followers[0], range.followers[1], `${key}|followers`));
+  const usualViews =
+    "views" in range.usual
+      ? between(range.usual.views[0], range.usual.views[1], `${key}|views`)
+      : followers * between(range.usual.perFollower[0], range.usual.perFollower[1], `${key}|views`);
   return {
     handle,
     size,
-    followers: Math.round(between(range.followers[0], range.followers[1], `${key}|followers`)),
-    usualViews: Math.round(between(range.views[0], range.views[1], `${key}|views`)),
+    followers,
+    usualViews: Math.round(usualViews),
     displayName: demo ? `Demo ${demo[2].charAt(0).toUpperCase()}${demo[2].slice(1)}` : `${handle} (demo)`,
     tag: demo ? demo[1] : null,
   };
@@ -286,7 +318,17 @@ function profileFor(account: Account): ProfileCandidate {
 const KINDS = ["ordinary", "breakout", "young", "strong", "lookalike", "no_views", "voice", "debate"] as const;
 type Kind = (typeof KINDS)[number];
 
-type FakePost = { id: string; time: number; account: Account; kind: Kind; text: string };
+type FakePost = { id: string; time: number; account: Account; kind: Kind; text: string; /** Set when it differs from the language of the request. */ language?: string };
+
+/** Note what a search or a timeline has shown, so that reading a post again returns the same post. */
+function remember(posts: readonly FakePost[], language: string): void {
+  for (const post of posts) shown.set(post.id, { handle: post.account.handle, text: post.text, language });
+  // A Map keeps insertion order: the entries noted longest ago go first.
+  for (const id of shown.keys()) {
+    if (shown.size <= SHOWN_LIMIT) break;
+    shown.delete(id);
+  }
+}
 
 /** A valid X post id for a publish time: the time in the high bits, the kind and a hash in the low 22. */
 function makeId(timeMs: number, kind: Kind, salt: string): string {
@@ -314,7 +356,8 @@ function numbersFor(account: Account, id: string): Pick<RawPostCandidate, "views
       reach = Math.max(4_000, usual * between(12, 35, `${seed}|reach`));
       break;
     case "young":
-      reach = account.followers * between(2.2, 2.8, `${seed}|reach`);
+      // Already seen by more than twice the author's followers, and still under three times its usual.
+      reach = account.followers * between(2.05, 2.3, `${seed}|reach`);
       break;
     case "strong":
       reach = usual * between(1.0, 1.5, `${seed}|reach`);
@@ -355,6 +398,11 @@ function numbersFor(account: Account, id: string): Pick<RawPostCandidate, "views
   };
 }
 
+/**
+ * A post as the search tool shows it. The real tool never shows an author's follower count on a
+ * post — only a profile lookup does — so here, too, that count is null on every post and is found
+ * only in the `profile` of a timeline or profile request.
+ */
 function candidateFor(post: FakePost, language: string): RawPostCandidate {
   return {
     url: `https://x.com/${post.account.handle}/status/${post.id}`,
@@ -363,7 +411,7 @@ function candidateFor(post: FakePost, language: string): RawPostCandidate {
     text: post.text,
     postedAt: new Date(post.time).toISOString(),
     ...numbersFor(post.account, post.id),
-    authorFollowers: post.account.followers,
+    authorFollowers: null,
     language,
   };
 }
@@ -550,7 +598,7 @@ function searchUsage(searchCalls: number, postsFetched: number, usersFetched: nu
 }
 
 function outcomeOf(parts: { posts: FakePost[]; language: string; toolCalls: ToolCallRecord[]; usersFetched: number; profile: ProfileCandidate | null; leads?: SearchOutcome["leads"]; notes: string; now: Date }): SearchOutcome {
-  const candidates = parts.posts.map((post) => candidateFor(post, parts.language));
+  const candidates = parts.posts.map((post) => candidateFor(post, post.language ?? parts.language));
   const fetchedSomething = candidates.length > 0 || parts.usersFetched > 0;
   return {
     usable: fetchedSomething,
@@ -678,6 +726,7 @@ function buildSearch(input: SearchPostsInput, now: Date): Built<SearchOutcome> {
     if (post.kind === "breakout" && !strongAuthors.includes(post.account.handle)) strongAuthors.push(post.account.handle);
   }
   const include = input.brief.relevance.include.map((entry) => oneLine(entry, 80)).filter(Boolean);
+  remember(posts, language || "en");
   const outcome = outcomeOf({
     posts,
     language: language || "en",
@@ -725,6 +774,7 @@ function buildTimeline(input: FetchTimelineInput, now: Date): Built<SearchOutcom
     { name: "x_keyword_search", arguments: JSON.stringify({ query: `from:${handle} -is:retweet -is:reply` }) },
     { name: "x_user_search", arguments: JSON.stringify({ query: handle }) },
   ];
+  remember(posts, "en");
   const outcome = outcomeOf({
     posts,
     language: "en",
@@ -751,9 +801,17 @@ function buildPosts(input: FetchPostsInput, now: Date): Built<SearchOutcome> {
     const published = postIdToDate(wanted.id);
     if (!published || published.getTime() >= latest) continue;
     seen.add(wanted.id);
-    // A post known only by its id still needs an author to be reported under.
+    const before = shown.get(wanted.id);
+    if (before) {
+      // Shown earlier: it comes back as the same post — its real author and its real text — whoever
+      // the request says wrote it. A reader that confirms a post by reading it again can rely on that.
+      posts.push({ id: wanted.id, time: published.getTime(), account: accountFor(before.handle), kind: kindOf(wanted.id), text: before.text, language: before.language });
+      continue;
+    }
+    // Never shown by this process (after a restart, say): all that is known is what the request
+    // says. The post is reported under the author named there — or a synthetic one when none is —
+    // with a short stand-in text; its numbers still follow from its author and id as always.
     const handle = normalizeHandle(wanted.handle) ?? parsePostUrl(wanted.url)?.handle ?? `demo_acct_${AUDIENCE[hash32(`${wanted.id}|author`) % AUDIENCE.length]}`;
-    // The text is deliberately short: the library keeps the longer text it stored when the post was first found.
     posts.push({ id: wanted.id, time: published.getTime(), account: accountFor(handle), kind: kindOf(wanted.id), text: `Demo post by @${handle}, read again.` });
   }
   const toolCalls: ToolCallRecord[] = posts.map((post) => ({ name: "x_thread_fetch", arguments: JSON.stringify({ post_id: post.id }) }));
@@ -1298,7 +1356,11 @@ function lensWire(input: AnalyseLensInput, evidence: readonly EvidenceItem[], ma
 const CONTENT_VERBS = /\b(write|draft|compose|rewrite)\b/;
 const CONTENT_ASKS = /\b(create|generate|make|give me|turn (this|these|it|that) into)\b.*\b(threads?|hooks?|angles?|scripts?|videos?|images?|calendar|drafts?|captions?|ideas)\b/;
 
-function draftKind(text: string): DraftKind {
+/** "Threads" after "on", "for", "to" or "in" is the platform; a thread anywhere else is the format. */
+const THREADS_THE_PLATFORM = /\b(?:on|for|to|in)\s+threads\b/g;
+
+function draftKind(lowered: string): DraftKind {
+  const text = lowered.replace(THREADS_THE_PLATFORM, " ");
   if (/\bthreads?\b/.test(text)) return "thread";
   if (/\bhooks?\b|\bopening lines?\b/.test(text)) return "hooks";
   if (/\bangles?\b|\bideas\b/.test(text)) return "angles";
@@ -1309,11 +1371,12 @@ function draftKind(text: string): DraftKind {
   return "post";
 }
 
-function draftPlatform(text: string): DraftPlatform {
-  for (const platform of ["linkedin", "instagram", "tiktok", "youtube", "facebook", "threads"] as const) {
-    if (hasWord(text, platform)) return platform;
+function draftPlatform(lowered: string): DraftPlatform {
+  for (const platform of ["linkedin", "instagram", "tiktok", "youtube", "facebook"] as const) {
+    if (hasWord(lowered, platform)) return platform;
   }
-  return hasWord(text, "x") || hasWord(text, "twitter") ? "x" : "any";
+  if (lowered.search(THREADS_THE_PLATFORM) !== -1) return "threads";
+  return hasWord(lowered, "x") || hasWord(lowered, "twitter") ? "x" : "any";
 }
 
 function routeWire(input: RouteMessageInput): unknown {
@@ -1324,8 +1387,7 @@ function routeWire(input: RouteMessageInput): unknown {
       reason: "The message asks for something to be written.",
       route: "content",
       research_question: null,
-      // "threads" as a format wins over Threads the platform when a thread is what was asked for.
-      content: { kind: draftKind(text), platform: draftKind(text) === "thread" && draftPlatform(text) === "threads" ? "any" : draftPlatform(text), request: oneLine(input.message, 580), count: count ? Number(count[1]) : null },
+      content: { kind: draftKind(text), platform: draftPlatform(text), request: oneLine(input.message, 580), count: count ? Number(count[1]) : null },
     };
   }
   const wantsNew = /\b(search|find|look (for|up|into)|research|investigate|what about|how about|dig into|other|another|more examples|latest|compare)\b/.test(text);
