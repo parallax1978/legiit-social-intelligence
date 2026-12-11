@@ -16,8 +16,22 @@ Provenance tags used below:
 | [openapi] | Management API spec `https://api.supabase.com/api/v1-json` (OpenAPI 3.0.0, public, no auth needed) |
 | [pgrst] | PostgREST `main` docs (latest release in changelog: 16.8, 2026-12-10) |
 | [next-docs] | `node_modules/next/dist/docs` (Next 16.5.1) |
+| [local-pg] | executed on a throwaway local PostgreSQL 16 with stand-in roles `anon`/`authenticated`/`service_role`, a stub `auth.users` + `auth.uid()`, and `pg_trgm` in schema `extensions` (not the Supabase platform) |
+| [tsc] | type-checked with this repo's TypeScript 5.9.3 against the installed `next`, `@supabase/ssr`, `@supabase/supabase-js` |
 | [inference] | my reasoning from the above; not stated verbatim in a doc |
 | **UNVERIFIED** | not confirmed in current docs, or depends on live-project state |
+
+What was actually run (2026-12-11):
+- All `ts`/`tsx` blocks except the `getClaims` signature illustration in 1.5 were extracted from this file and compiled with
+  `tsc --noEmit` (strict, `moduleResolution: bundler`) against a stub `Database` type and stub mail helpers: 0 errors. A negative
+  control confirmed the compiler rejects `response.cookies.setAll(...)` and a wrong RPC argument name. Type-checked only:
+  no snippet was executed, and nothing was run against any Supabase service. [tsc]
+- Every `sql` block of sections 3, 4, 6.4, 6.6, 6.7 and 7.1 was extracted from this file and executed in dependency order on a
+  local PostgreSQL 16 without error, plus the behavioural checks quoted inline. [local-pg]
+- The pg_cron / pg_net / Vault blocks (6.2, 6.3) were executed only against **stub** functions and tables that copy the documented
+  signatures (`cron.schedule`, `cron.alter_job`, `cron.unschedule`, `net.http_post`, `vault.create_secret`, ...): this checks
+  syntax, named arguments and the embedded job SQL, not the real extensions. The `create extension` block in 6.1 and the
+  Management API `curl` blocks were not executed.
 
 No credentials were used. Nothing here was checked against the live project; every statement about the
 project's current settings (signing keys, Confirm email, templates, hooks, SMTP, extensions) is **UNVERIFIED** (section 8).
@@ -28,8 +42,9 @@ project's current settings (signing keys, Confirm email, templates, hooks, SMTP,
 
 1. **Auth config is project-wide and shared with the other app.** Templates, SMTP, Send Email Hook, rate limits, Site URL,
    redirect allow-list, password rules, JWT expiry, "Confirm email": changing any of them changes the other app. The
-   app-sent-email design (section 2) needs **zero** Auth config changes: we build links to our own domain carrying
-   `token_hash` and call `verifyOtp` server-side, so not even the redirect allow-list is involved.
+   app-sent-email design (section 2) needs **no** Auth config change: we build links to our own domain carrying
+   `token_hash` and call `verifyOtp` server-side, so not even the redirect allow-list is involved. (Existing settings can
+   still constrain it, e.g. CAPTCHA or a disabled email provider: run the read-only audit in 5.4 first.)
 2. **These calls make Supabase send its own email from the shared templates. Do not call them:** `auth.signUp()`,
    `auth.resetPasswordForEmail()`, `auth.signInWithOtp()`, `auth.resend()`, `auth.updateUser({ email })`,
    `auth.reauthenticate()`, `auth.admin.inviteUserByEmail()`. Use `auth.admin.generateLink()` + own mailer.
@@ -46,7 +61,7 @@ project's current settings (signing keys, Confirm email, templates, hooks, SMTP,
    `cacheComponents: true`, where that segment config is not supported.** Auth-bound reads must simply never sit inside
    `'use cache'`, and `cookies()` readers go under `<Suspense>`. [next-docs]
 8. **Supabase docs snippet `myNewResponse.cookies.setAll(supabaseResponse.cookies.getAll())` does not work on Next 16.5.1**:
-   `ResponseCookies` has `get/getAll/has/set/delete`, no `setAll` (checked in `node_modules/next`). Use
+   `ResponseCookies` has `get/getAll/has/set/delete`, no `setAll` (`node_modules/next`; compiler error TS2551 [tsc]). Use
    `supabaseResponse.cookies.getAll().forEach((c) => res.cookies.set(c))`.
 9. **Auth rate limits are per IP, and a server-first app calls Auth from a few server egress IPs** (`/token` 150 per
    5 min, `/verify` 30 per 5 min): all users share one bucket unless IP forwarding is enabled (needs a secret key, section 2.9).
@@ -57,9 +72,21 @@ project's current settings (signing keys, Confirm email, templates, hooks, SMTP,
     and Route Handler; the proxy is only a session refresher / coarse redirect. [next-docs]
 12. **`generateLink({ type: 'email_change_new' })` returns a `hashed_token` that does not verify**; use the `token`
     query param of `action_link` (section 2.2). [auth-src]
-13. **Functions are EXECUTE-able by PUBLIC by default**, so every function in the exposed `intel` schema is callable by
-    `anon` at `/rest/v1/rpc/<name>` unless revoked (section 3.4).
+13. **Functions are EXECUTE-able by PUBLIC by default**, so every function in the exposed `intel` schema is callable at
+    `/rest/v1/rpc/<name>` by every API role that has `USAGE` on the schema (`anon` included if the docs' permissive grants
+    are applied) unless EXECUTE is revoked per function (section 3.4).
 14. **`service_role` has no own statement timeout but inherits `authenticator`'s 8 s** over the Data API (section 6.7).
+
+Baseline that follows from these notes [inference]:
+- Two client factories: cookie-bound (publishable/anon key, per request) and service (secret/service_role key, no session).
+- `proxy.ts` refreshes with `getClaims()`; every Server Action / Route Handler re-checks with `getClaims()`; `getUser()` before destructive actions.
+- Sign-up, recovery, resend, email change: `auth.admin.generateLink` + own mailer; link to `/auth/confirm` (GET page, POST verify).
+- `signOut({ scope: 'local' })` only.
+- `intel`: exposed last in `db_schema`; schema usage and grants for `service_role` only, `authenticated` added per table when a
+  user-scoped read path exists; RLS enabled on every table; functions `security invoker`, `set search_path = ''`, explicit per-function revoke/grant.
+- Scheduling: pg_cron + pg_net + Vault, all names prefixed `intel-` / `intel_`; job claiming through one VOLATILE RPC with a lease.
+- First step on the real project is a read-only audit: `GET /v1/projects/{ref}/config/auth`, `GET /v1/projects/{ref}/postgrest`,
+  `GET /v1/projects/{ref}/api-keys`, plus the extension, `cron.job` and default-privilege queries (3.2, 5.4, 6.1, 6.2).
 
 ---
 
@@ -620,7 +647,7 @@ export async function updatePasswordAction(_prev: unknown, formData: FormData) {
 | OTP / signup confirmation / password reset | `/otp`, `/signup`, `/recover` | user | 60 s between requests for the same user |
 | Verification | `/verify` | IP | 30 per 5 min, burst 30 |
 | Token endpoint | `/token` (password, refresh, ID token, PKCE grants) | IP | 150 per 5 min, burst 30 |
-| MFA challenge/verify | `/factors/:id/challenge|verify` | IP | 15 per min, burst 30 (not customizable) |
+| MFA challenge/verify | `/factors/:id/challenge`, `/factors/:id/verify` | IP | 15 per min, burst 30 (not customizable) |
 
 - Not limited: `/admin/*` (incl. `generate_link`), `GET /user`. [auth-src route table]
 - Relevant to this design: `signInWithPassword` and token refresh (`/token`), `verifyOtp` (`/verify`), `updateUser` (`PUT /user`).
@@ -768,7 +795,8 @@ alter default privileges for role postgres in schema intel grant all on tables  
 alter default privileges for role postgres in schema intel grant all on sequences to service_role;
 alter default privileges for role postgres in schema intel grant execute on routines to service_role;
 
--- Nothing for anon. Without USAGE on the schema every request as anon fails with 42501 (HTTP 401).
+-- Nothing for anon. Without USAGE on the schema every request as anon fails with
+-- 42501 "permission denied for schema intel" [local-pg] (PostgREST: HTTP 401 for anon, 403 for a signed-in user).
 
 -- Only if signed-in users query intel through the cookie-bound client (RLS-enforced), per table:
 -- grant usage on schema intel to authenticated;
@@ -795,7 +823,24 @@ where n.nspname = 'intel';
 
 select has_schema_privilege('anon', 'intel', 'usage') as anon_usage,
        has_schema_privilege('authenticated', 'intel', 'usage') as auth_usage;
+
+-- Default privileges for future objects, per creating role and schema ("(global)" = all schemas).
+-- Adapted from the docs query; "Default privileges differ between projects". Run this on the shared project before relying on any default.
+select d.defaclrole::regrole as creator,
+       case when d.defaclnamespace = 0 then '(global)' else d.defaclnamespace::regnamespace::text end as schema,
+       case d.defaclobjtype when 'r' then 'tables' when 'S' then 'sequences' when 'f' then 'functions'
+                            when 'T' then 'types' when 'n' then 'schemas' end as object_type,
+       case when a.grantee = 0 then 'PUBLIC' else a.grantee::regrole::text end as grantee,
+       string_agg(a.privilege_type, ', ' order by a.privilege_type) as privileges
+from pg_default_acl d
+cross join lateral aclexplode(d.defaclacl) a
+group by 1, 2, 3, 4
+order by 1, 2, 3, 4;
 ```
+
+  Docs: the internal `supabase_admin` role also holds default privileges granting to `anon`, `authenticated`, `service_role`; and the
+  docs' own query "leaves out the `execute` privilege that every new function receives through `PUBLIC`" (it is a built-in default,
+  absent from `pg_default_acl` until someone alters it).
 
 ### 3.3 Client usage [auth-js-src / postgrest-js 2.120][docs]
 
@@ -849,6 +894,10 @@ Errors worth mapping [docs: api/rest/postgrest-error-codes]:
   - Global fix (docs): `alter default privileges for role postgres revoke execute on functions from public;` It affects
     functions later created by `postgres` in **every** schema, i.e. also the other app's future functions. Risky on a shared project.
   - Safe fix: revoke per function in the same migration that creates it (template below) and verify with the audit query in 3.2.
+  - Confirmed [local-pg]: after the per-schema revoke a newly created function still had
+    `has_function_privilege('anon', ..., 'execute') = true`; after the global revoke it was `false`, while the per-schema
+    `grant execute ... to service_role` default still applied. Functions that never got an explicit revoke
+    (`rebuild_rollups`, `search_titles` in the test) stayed executable by `anon`/`authenticated` via PUBLIC.
   - A role also needs `USAGE` on schema `intel` to call anything in it, so not granting schema usage to `anon` (3.2) already blocks `anon`. `authenticated` is blocked the same way until it is granted usage.
 - `security invoker` is the default and the recommendation. For `security definer`: "you must set `search_path = ''`" and schema-qualify
   every identifier; any role can call it by default, including `anon`; check authorization inside the body.
@@ -950,6 +999,11 @@ explain analyze select * from intel.saved_searches;   -- look for InitPlan on au
 rollback;
 ```
 
+Observed with the table and policies above [local-pg]: user A sees only A's row; inserting a row for another `user_id` fails
+with `42501`; `authenticated` without a `sub` sees 0 rows; `service_role` sees all rows; `explain` shows `InitPlan` feeding
+`Index Cond: (user_id = $0)`; a plain view over the table returned all users' rows to `authenticated` while the
+`security_invoker = true` view returned only the caller's row.
+
 pgTAP: `supabase test new <name>`, `supabase test db`. Auto-enabling RLS on every new table is possible with an event trigger
 (docs: database/postgres/event-triggers), but event triggers are database-wide: avoid on a shared project.
 
@@ -983,7 +1037,7 @@ Scoped-token permissions needed for this project's tasks:
 | Read auth config | `GET /v1/projects/{ref}/config/auth` | Auth config (Read only) | `auth_config_read` |
 | Change auth config | `PATCH /v1/projects/{ref}/config/auth` | **Auth config (Read and write) AND Project settings (Read and write)** | `auth_config_write` + `project_admin_write` |
 | List API keys | `GET /v1/projects/{ref}/api-keys` | API keys (Read only); `?reveal=true` also needs API key secrets (Read only) | `api_gateway_keys_read` (+ `api_gateway_keys_secret_read`) |
-| Advisors | `GET /v1/projects/{ref}/advisors/security|performance` | Advisors (Read only) | `advisors_read` |
+| Advisors | `GET /v1/projects/{ref}/advisors/security`, `GET /v1/projects/{ref}/advisors/performance` | Advisors (Read only) | `advisors_read` |
 | Health | `GET /v1/projects/{ref}/health` | Project settings (Read only) | |
 
 ### 5.2 Run SQL
@@ -1068,7 +1122,7 @@ curl -s -X PATCH "https://api.supabase.com/v1/projects/$PROJECT_REF/config/auth"
 | `POST /v1/projects/{ref}/database/migrations` | `{ query (required), name?, rollback? }`, optional header `Idempotency-Key` | applies SQL and records it |
 | `PUT /v1/projects/{ref}/database/migrations` | same body | records ("upserts") without applying |
 | `DELETE /v1/projects/{ref}/database/migrations?gte=<version>` | | rolls back and removes from history |
-| `GET | PATCH /v1/projects/{ref}/database/migrations/{version}` | PATCH `{ name?, rollback? }` | `{ version, name, statements[], rollback[], created_by, idempotency_key }` |
+| `GET`, `PATCH /v1/projects/{ref}/database/migrations/{version}` | PATCH `{ name?, rollback? }` | `{ version, name, statements[], rollback[], created_by, idempotency_key }` |
 
 CLI equivalents [docs: deployment/database-migrations]: files `supabase/migrations/<timestamp>_name.sql`; `supabase migration new <name>`,
 `supabase migration up` (local), `supabase db reset` (local), `supabase db push --remote` (`--include-seed`, `--yes`),
@@ -1086,10 +1140,40 @@ Shared-project cautions:
 
 ### 5.7 Advisors, types, health
 
-- `GET /v1/projects/{ref}/advisors/security` (optional `?lint_type=sql`) and `GET /v1/projects/{ref}/advisors/performance` (experimental) ->
-  `{ "lints": [{ "name", "title", "level": "ERROR"|"WARN"|"INFO", "facing": "EXTERNAL", "categories": ["SECURITY"|"PERFORMANCE"|"HEALTH"],
-  "description", "detail", "remediation", "metadata": { "schema", "name", "entity", "type", "fkey_name", "fkey_columns" }, "cache_key" }] }`.
-  Filter client-side on `metadata.schema == "intel"`; the rest belongs to the other app.
+- `GET /v1/projects/{ref}/advisors/security` (optional `?lint_type=sql`) and `GET /v1/projects/{ref}/advisors/performance` (experimental).
+  Response shape below. Filter client-side on `metadata.schema == "intel"`; the rest belongs to the other app.
+
+```jsonc
+{
+  "lints": [
+    {
+      "name": "function_search_path_mutable",       // spec enum, no numeric prefix (docs pages use 0011_function_search_path_mutable)
+      "title": "...",
+      "level": "WARN",                               // "ERROR" | "WARN" | "INFO"
+      "facing": "EXTERNAL",
+      "categories": ["SECURITY"],                    // "SECURITY" | "PERFORMANCE" | "HEALTH"
+      "description": "...",
+      "detail": "...",
+      "remediation": "<url>",
+      "metadata": {                                  // optional object
+        "schema": "intel", "name": "...", "entity": "...",
+        "type": "function",                          // table | view | materialized view | foreign table | auth | function | extension | compliance | health
+        "fkey_name": "...", "fkey_columns": []
+      },
+      "cache_key": "...",
+      "observed_at": "..."                           // optional
+    }
+  ]
+}
+```
+
+  `name` enum in the spec includes: `unindexed_foreign_keys`, `auth_users_exposed`, `auth_rls_initplan`, `no_primary_key`, `unused_index`,
+  `multiple_permissive_policies`, `policy_exists_rls_disabled`, `rls_enabled_no_policy`, `duplicate_index`, `security_definer_view`,
+  `function_search_path_mutable`, `rls_disabled_in_public`, `extension_in_public`, `rls_references_user_metadata`,
+  `materialized_view_in_api`, `foreign_table_in_api`, `unsupported_reg_types`, `auth_otp_long_expiry`, `auth_otp_short_length`,
+  `auth_leaked_password_protection`, `auth_password_policy_missing`, `leaked_service_key`, plus platform health checks.
+  `extension_in_public` is a reason to install extensions into schema `extensions`, not `public`.
+
 - `POST /v2/projects/{ref}/advisors/run` body `{ "data": { "type": "project_advisors", "attributes": { "lints": [{ "name": "..." }] } } }` (1..15 lints).
 - Lint names seen in docs: `0001_unindexed_foreign_keys`, `0003_auth_rls_initplan`, `0006_multiple_permissive_policies`,
   `0008_rls_enabled_no_policy`, `0010_security_definer_view`, `0011_function_search_path_mutable`, `0013_rls_disabled_in_public`,
@@ -1224,6 +1308,7 @@ create table intel.jobs (
   max_attempts int not null default 5,
   locked_by    text,
   locked_until timestamptz,
+  heartbeat_at timestamptz,
   last_error   text,
   created_at   timestamptz not null default now(),
   updated_at   timestamptz not null default now()
@@ -1268,6 +1353,9 @@ const { data: jobs, error } = await db.rpc('claim_jobs', { p_worker: workerId, p
 // POST /rest/v1/rpc/claim_jobs, Content-Profile: intel. Argument keys must equal the SQL parameter names (else PGRST202).
 ```
 
+- Checked [local-pg] (plain SQL sessions, not through PostgREST): with 3 due jobs, `claim_jobs('w1', 2)` returned 2, the next call 1,
+  the next 0; a job whose `locked_until` had passed was reclaimed with `attempts = 2`; with one session holding its claim
+  transaction open, a second concurrent call returned the other rows immediately (no blocking, no duplicate).
 - Completion, failure and heartbeat are separate guarded updates (`... where id = $1 and locked_by = $2 and status = 'running'`),
   each its own request/transaction. A crashed worker's job is reclaimed when `locked_until` passes; enforce `attempts < max_attempts` in the app or the function.
 - The docs themselves use `for update skip locked` in a dequeue function (Send Email Hook guide).
@@ -1306,7 +1394,8 @@ await db.from('posts').select('id,title').textSearch('fts', userQuery, { type: '
   need an RPC that returns ranked rows.
 - Trigram similarity operators (`%`, `<->`, `similarity()`) are not expressible as PostgREST filters: wrap them in an RPC. `ilike` filters can use the trigram GIN index.
 - If `pg_trgm` lives in schema `extensions`, functions with `set search_path = ''` must reference `extensions.similarity(...)` and
-  `operator(extensions.%)`. The operator-class qualification shown above is plain Postgres syntax. [inference]
+  `operator(extensions.%)`; the index needs `extensions.gin_trgm_ops`. All three forms ran [local-pg]. Which schema the hosted
+  project's `pg_trgm` is (or would be) installed in is **UNVERIFIED**.
 - Generated-column expressions must be immutable: use the two-argument `to_tsvector('english', ...)`.
 
 ### 6.7 Timeouts [docs: database/postgres/timeouts][pgrst]
@@ -1363,6 +1452,7 @@ create table intel.profiles (
 - Reference only the primary key of Supabase-managed tables (`auth.users.id`); other auth objects "may change at any time".
 - `ON DELETE` options: `CASCADE`, `RESTRICT`, `SET NULL`, `SET DEFAULT`, `NO ACTION` (default; blocks the delete). Any `intel` FK to
   `auth.users` that is not `CASCADE`/`SET NULL` makes user deletion fail **for the other app too** (Dashboard and API return a database error).
+  Both behaviours ran [local-pg]: the `CASCADE` child rows disappeared with the user; a default (`NO ACTION`) FK blocked the delete with `23503`.
 - Index every referencing column (lint `0001_unindexed_foreign_keys`); cascades without an index scan the child table per deleted user.
 - Avoid triggers on `auth.users` in a shared project: a failing trigger blocks sign-ups for both apps (`Database error saving new user`).
   If unavoidable: `security definer set search_path = ''`, function in a non-exposed schema, exception-safe body. Prefer lazily creating `intel` rows on first sign-in. [inference]

@@ -63,12 +63,28 @@ Rules shared by all lenses:
   they describe what people say, not what performs.
 - Interpretation ("why it matters", "why it may work") is stored in its own field and labelled as such.
 
+Per-lens rules (enforced in code after the model has worded things):
+
+| Lens | Evidence it may use | A finding is written only when |
+|---|---|---|
+| `standouts` | proven examples in the window, at most 2 per creator | one finding per post (`post:<id>`); `demonstrated` when it is a Breakout on a reliable baseline or was confirmed on a second check |
+| `momentum` | Emerging posts and young proven posts | `classifyTrend` says `emerging_signal` (→ `emerging_topic`) or `demonstrated_growth` (→ `trend`); `isolated` themes are dropped |
+| `voices` | any on-topic post with real interactions, including Discussion | at least 2 different people say it |
+| `debates` | on-topic posts drawing replies and quotes | at least 2 positions held by at least 2 different accounts |
+| `creators` | creators with account-relative evidence on this subject | at least one Breakout, or two proven posts that are not "normal for this account"; a large account with ordinary results never qualifies |
+| `patterns` | proven examples of the last 30 days with their post analysis | at least `sources.patternMinCreators` independent creators show it |
+| `opportunities` | fresh findings plus proven and emerging posts | it cites at least one proven or emerging post and its hook passes the originality check |
+
 ### No repeats
 
 `findings` is unique on `(kind, topic_id, novelty_key)`. `novelty_key` is the stable identity of the
-idea (`post:<id>` for a standout, a normalised theme slug for trends and patterns, the handle for a
-creator). Re-discovering something updates `last_confirmed_at` and its evidence instead of creating a
-new item. Findings expire (`valid_until`): standouts 7 days, emerging subjects 5, trends 14, patterns
+idea (`post:<id>` for a standout, the handle for a creator, a word-order-independent theme key for
+everything else). Because a model rarely words the same idea the same way twice, themes are also
+matched by **shared evidence** (the same posts) and by **shared words** in the title
+(`src/lib/feed/store.ts` → `upsertFinding`). Re-discovering something updates `last_confirmed_at`
+and its evidence instead of creating a new item; an earned evidence level is never lowered; a
+finding the operator hid stays hidden. Lenses also give the model the titles of current findings and
+ask it to reuse a title when it means the same thing. Findings expire (`valid_until`): standouts 7 days, emerging subjects 5, trends 14, patterns
 30, audience 14, debates 7, opportunities 10, creators 21.
 
 ## 3. System agents (`agent.tick`)

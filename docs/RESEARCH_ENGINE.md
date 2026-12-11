@@ -37,6 +37,30 @@ cancelRun(actor, runId) / renameSession / setSaved / archiveSession / deleteSess
 It stores a snapshot of the relevant policy on the run, so operator changes never alter a run mid-flight.
 Errors are typed (`ResearchError` with a customer-safe message and a code such as `allowance_reached`).
 
+## 2a. Shared state modules (read before touching the engine)
+
+| Module | What it owns |
+|---|---|
+| `src/lib/research/runs.ts` | The run row, its search angles (`run_searches`), its evidence set (`run_posts`) and profiled creators (`run_creators`). Compare-and-set phase changes (`transition`), atomic totals and progress lines (`recordProgress`), `finishRun` / `failRun` / `cancelRunRow`. |
+| `src/lib/research/context.ts` | JSON shapes: the policy snapshot frozen on a run (`RunPolicy`), strategy memory (`Strategy`), background `Mission`, conversation memory (`SessionContext`). |
+| `src/lib/research/evidence.ts` | Loads a run's evidence with library data and assessments; builds aliased `EvidenceItem`s. |
+| `src/lib/research/mission.ts` | `startMissionRun` — how background sweeps start a run. |
+| `src/lib/research/views.ts`, `errors.ts` | Customer-facing view types and `ResearchError`. |
+
+Rules of the state machine:
+
+- A step proceeds only when the run is `running`, in the phase it expects and (where relevant) in the
+  round named by its payload. Anything else means another job got there first or the run ended: exit quietly.
+- Phase changes are made with `transition()` **before** the follow-up jobs are enqueued. If the process
+  dies in between, the scheduler's recovery re-enqueues the right job for the phase the run is in.
+- Totals written by jobs that finish at the same moment (cost, counters, progress lines) go through
+  `recordProgress()`, which is atomic in the database. Never read-modify-write `stats`, `progress` or `cost_usd`.
+- Qualification always uses the **live** operator rules (one qualification engine); everything else that
+  shapes a run (depth, models, evidence targets, cache windows) comes from the snapshot on the run
+  (`effectivePolicy(live, run.policy)`).
+- Job dedupe keys: `run:<id>:plan`, `run:<id>:search:<searchId>`, `run:<id>:evaluate:<round>:<baselinesUsed>`,
+  `run:<id>:baseline:<creatorId>`, `run:<id>:write`.
+
 ## 3. Phases and jobs
 
 ```
@@ -125,7 +149,12 @@ A failed angle does not fail the run; the strategist is told that it failed.
 2. **Qualification** — `assessPosts(postIds, topicId)` loads each post's facts, its observations, the
    creator's latest baseline and the topic cohort, and calls `assessPost`. Results are stored on the
    post and snapshotted on `run_posts`.
-3. **Tally** — `tallyEvidence` → `stats`.
+   Roles on `run_posts`: `example` (Breakout, High performer, Emerging), `discussion`, `rejected`
+   (`off_topic`, `low_reach`, `no_text`).
+   Topic links (`post_topics`): a background sweep stores every judgement for its topic; customer
+   research stores only on-topic posts and never the judge's wording (it could echo a private question).
+3. **Tally** — `tallyEvidence` → `stats`. Per-round arrays in the strategy memory are recomputed from
+   the evidence rows each time, so repeating the step gives the same result.
 4. **Decision** — `evaluateSufficiency` (pure, unit-tested):
 
 | Outcome | When | Next |
@@ -186,7 +215,12 @@ for that account.
      timestamped observations, or more creators than at an earlier sweep); otherwise
      `emerging_signal` (≥ `sources.signalMinCreators`), otherwise the item is demoted;
    - `confidence` is set from the tally; limitations are added automatically (few proven examples,
-     baselines unavailable, view counts not reported, searches are samples not complete counts).
+     baselines unavailable, view counts not reported, searches are samples not complete counts);
+   - **figures**: the writer is told not to quote numbers (the reader sees the measured numbers beside
+     every referenced post). Any count, ratio or percentage that still appears in the text is checked
+     against the evidence (`src/lib/research/figures.ts`); unsupported figures trigger one rewrite, and
+     sentences that still carry them are removed. The same guard runs on follow-up answers, briefings,
+     lens output and creator reports.
 5. Save the report, quality and final status; write the assistant `report` message; refresh the
    session context (brief + evidence index + short summary) and title.
 6. Notification: if the customer opted in and has not opened the result two minutes after completion,
@@ -220,11 +254,18 @@ Plain language, updated by the jobs (`ProgressStep`):
 7. Looking again — the strategist's diagnosis in plain words
 8. Writing your report
 
+Keys (stable, so the interface can group and update lines): `understand`, `library`,
+`search:<round>` (group header), `angle:<round>:<angleKey>` (one per angle, shown under its header),
+`read:<round>`, `measure:<round>`, `verify:<round>`, `refine:<round>` (the diagnosis that leads into
+that round), `write`. A line is updated in place when a step reports again.
+
 ## 5. Recovery
 
-- The scheduler finds runs that are `running` with a stale heartbeat and no live job, and re-enqueues
-  the job for their current phase (safe: handlers are idempotent). After repeated stalls a run is
-  finalised as `partial` with whatever evidence it holds, or `failed` with a customer-safe message.
+- The scheduler finds live runs with a stale heartbeat (4 minutes) and no live job, and re-enqueues
+  the job for their current phase (safe: handlers are idempotent). A run that is still not finished
+  long after it started (45 minutes for customer research, 90 for background) is closed: with
+  on-topic evidence it goes straight to writing and ends `partial`; without, it ends `failed` with a
+  customer-safe message.
 - Non-recoverable provider errors (invalid request, rejected key, exhausted credits) are never retried.
   They fail the step, raise a system event for the operator, and — for billing errors — pause paid
   background work.
