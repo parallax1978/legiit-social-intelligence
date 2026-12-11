@@ -80,8 +80,9 @@ async function record(
       meta: outcome.meta satisfies JsonObject,
     };
     const { error } = await svc().from("email_log").insert(row);
-    // The account was deleted in the meantime: keep the record without the link to it.
-    if (error?.code === "23503") await svc().from("email_log").insert({ ...row, user_id: null });
+    // The account was deleted in the meantime: keep the record, but neither the link to the
+    // account nor the address may outlive it.
+    if (error?.code === "23503") await svc().from("email_log").insert({ ...row, user_id: null, to_email: "(removed)" });
     else if (error) console.error(`[email] could not record a ${outcome.status} email of kind ${row.kind}: ${error.message}`);
   } catch (err) {
     console.error("[email] could not record an email", describeError(err));

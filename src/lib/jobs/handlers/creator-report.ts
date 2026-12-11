@@ -1,8 +1,6 @@
 import "server-only";
-import { FatalError } from "@/lib/errors";
+import { runCreatorReport } from "@/lib/creators/report";
 import type { JobHandler } from "@/lib/jobs/types";
 
-/** Placeholder for "creator.report" jobs: the module that owns this job type replaces the body. */
-export const handle: JobHandler<"creator.report"> = async () => {
-  throw new FatalError("This job type is not available yet", { code: "handler_missing" });
-};
+/** "creator.report": prepare one creator report (src/lib/creators/report.ts). Idempotent. */
+export const handle: JobHandler<"creator.report"> = (payload, ctx) => runCreatorReport(payload.reportId, ctx);

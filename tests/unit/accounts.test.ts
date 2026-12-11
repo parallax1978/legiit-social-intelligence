@@ -7,9 +7,13 @@ import { PASSWORD_MIN_LENGTH, passwordProblem } from "@/lib/auth/form-state";
 import { loginPath, safeNextPath } from "@/lib/auth/redirects";
 import { UNSUBSCRIBE_URL_PLACEHOLDER, cleanLine, escapeHtml, renderEmail, safeUrl } from "@/lib/email/layout";
 import {
+  accountClosed,
   accountDeleted,
+  accountWasClosed,
   alreadyRegistered,
   confirmEmail,
+  noAccount,
+  reopenAccount,
   contentAlert,
   digest,
   researchComplete,
@@ -297,11 +301,14 @@ describe("email templates", () => {
 
   const essential: Record<string, EmailContent> = {
     confirmEmail: confirmEmail({ url: link("/auth/confirm?token_hash=abc&type=signup&next=%2Fwelcome") }),
-    confirmEmailChoose: confirmEmail({ url: link("/auth/confirm?token_hash=abc&type=signup&next=%2Freset-password"), choosePassword: true }),
-    alreadyRegistered: alreadyRegistered({ loginUrl: link("/login"), resetUrl: link("/auth/confirm?token_hash=def&type=recovery&next=%2Freset-password") }),
+    alreadyRegistered: alreadyRegistered({ loginUrl: link("/login"), forgotUrl: link("/forgot-password") }),
+    noAccount: noAccount({ signupUrl: link("/signup") }),
+    reopenAccount: reopenAccount({ url: link("/auth/confirm?token_hash=jkl&type=recovery&intent=reopen") }),
+    accountWasClosed: accountWasClosed({ signupUrl: link("/signup") }),
     resetPassword: resetPassword({ url: link("/auth/confirm?token_hash=ghi&type=recovery&next=%2Freset-password") }),
     welcome: welcome({ name: HOSTILE, todayUrl: link("/today"), researchUrl: link("/research") }),
     accountDeleted: accountDeleted(),
+    accountClosed: accountClosed(),
   };
   const optional: Record<string, EmailContent> = {
     researchComplete: researchComplete({ title: HOSTILE, headline: HOSTILE, summaryLines: [HOSTILE, "Second point"], url: link("/research/1") }),
@@ -360,9 +367,15 @@ describe("email templates", () => {
     const url = link("/auth/confirm?token_hash=abc&type=signup&next=%2Fwelcome");
     expect(essential.confirmEmail?.text).toContain(url);
     expect(essential.confirmEmail?.html).toContain(escapeHtml(url));
-    expect(essential.confirmEmailChoose?.text).toContain("choose your password");
+    // Every new account chooses its password after confirming (finding 1).
+    expect(essential.confirmEmail?.text).toContain("choose your password");
     expect(essential.alreadyRegistered?.text).toContain(link("/login"));
-    expect(essential.alreadyRegistered?.text).toContain("type=recovery");
+    expect(essential.alreadyRegistered?.text).toContain(link("/forgot-password"));
+    // "You already have an account" carries no token: asking for it again can never invalidate a link (finding 3).
+    expect(essential.alreadyRegistered?.text).not.toContain("token_hash");
+    expect(essential.noAccount?.text).toContain(link("/signup"));
+    expect(essential.noAccount?.text).not.toContain("token_hash");
+    expect(essential.reopenAccount?.text).toContain("intent=reopen");
   });
 
   it("follows the brand rules: text wordmark, one purple button, 560px, no images", () => {
@@ -517,29 +530,36 @@ describe("password rule", () => {
 });
 
 describe("form validation", () => {
-  it("normalises the email address", () => {
-    const parsed = signUpSchema.safeParse({ email: "  Jane.Doe@Example.COM ", password: "Tr1cky-Enough" });
+  it("normalises the email address and the optional first name", () => {
+    const parsed = signUpSchema.safeParse({ email: "  Jane.Doe@Example.COM ", firstName: "  Jane " });
     expect(parsed.success).toBe(true);
-    if (parsed.success) expect(parsed.data).toEqual({ email: "jane.doe@example.com", password: "Tr1cky-Enough" });
+    if (parsed.success) expect(parsed.data).toEqual({ email: "jane.doe@example.com", firstName: "Jane" });
+    const noName = signUpSchema.safeParse({ email: "jane@example.com", firstName: "" });
+    expect(noName.success && noName.data.firstName).toBeNull();
   });
 
   it("reports the first problem of each field", () => {
-    const parsed = signUpSchema.safeParse({ email: "not-an-email", password: "short" });
+    const parsed = signUpSchema.safeParse({ email: "not-an-email", firstName: "<b>Jane</b>" });
     expect(parsed.success).toBe(false);
     if (!parsed.success) {
       const errors = fieldErrorsOf(parsed.error);
       expect(errors.email).toBe("Enter a valid email address.");
-      expect(errors.password).toMatch(/at least 10/);
+      expect(errors.firstName).toMatch(/letters/);
     }
     const missing = signUpSchema.safeParse({});
     expect(missing.success).toBe(false);
-    if (!missing.success) expect(Object.keys(fieldErrorsOf(missing.error)).sort()).toEqual(["email", "password"]);
+    if (!missing.success) expect(Object.keys(fieldErrorsOf(missing.error)).sort()).toEqual(["email"]);
   });
 
-  it("applies the email rule of the password to sign-up", () => {
-    const parsed = signUpSchema.safeParse({ email: "janedoe@example.com", password: "janedoe-2026-xy" });
-    expect(parsed.success).toBe(false);
-    if (!parsed.success) expect(fieldErrorsOf(parsed.error).password).toMatch(/email address/);
+  it("never takes a password at sign-up (finding 1)", () => {
+    const parsed = signUpSchema.safeParse({ email: "jane@example.com", password: "Tr1cky-Enough" });
+    expect(parsed.success).toBe(true);
+    if (parsed.success) expect(parsed.data).not.toHaveProperty("password");
+    expect(Object.keys(signUpSchema.shape).sort()).toEqual(["email", "firstName"]);
+  });
+
+  it("applies the email rule of the password where a password is chosen", () => {
+    expect(passwordProblem("janedoe-2026-xy", "janedoe@example.com")).toMatch(/email address/);
   });
 
   it("does not apply the new-password rule when signing in", () => {
@@ -596,7 +616,8 @@ describe("rate-limit buckets", () => {
     expect(buckets.usage("research", USER_ID)).toBe(`usage:research:user:${USER_ID}`);
   });
 
-  it("reads the visitor address from the first forwarded hop and validates it", () => {
+  it("reads the visitor address from the platform's headers on Vercel and validates it (finding 13)", () => {
+    vi.stubEnv("VERCEL", "1");
     const from = (headers: Record<string, string>) => clientIp(new Headers(headers));
     expect(from({ "x-forwarded-for": "203.0.113.7, 10.0.0.1, 10.0.0.2" })).toBe("203.0.113.7");
     expect(from({ "x-forwarded-for": " 203.0.113.7:51234 " })).toBe("203.0.113.7");

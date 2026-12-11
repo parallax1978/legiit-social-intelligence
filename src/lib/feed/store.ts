@@ -383,20 +383,25 @@ export async function setFindingHidden(id: string, hidden: boolean): Promise<voi
 
 /** How many current findings each topic has (used to tell "ready" topics from ones still warming up). */
 export async function countFindingsByTopic(topicIds: string[], now: Date): Promise<Map<string, number>> {
+  // One exact count per topic: reading the rows and tallying them is cut off by the API's row cap
+  // of 1,000, which would make busy topics look empty.
   const out = new Map<string, number>();
-  if (topicIds.length === 0) return out;
-  const rows = unwrapRows(
-    await svc()
-      .from("findings")
-      .select("topic_id")
-      .in("topic_id", topicIds)
-      .eq("status", "active")
-      .or(`valid_until.is.null,valid_until.gt.${now.toISOString()}`)
-      .limit(5000),
-    "count findings by topic",
-  );
-  for (const row of rows) {
-    if (row.topic_id) out.set(row.topic_id, (out.get(row.topic_id) ?? 0) + 1);
+  const ids = [...new Set(topicIds)];
+  const at = now.toISOString();
+  for (let i = 0; i < ids.length; i += 6) {
+    const counted = await Promise.all(
+      ids.slice(i, i + 6).map(async (id) => {
+        const result = await svc()
+          .from("findings")
+          .select("id", { count: "exact", head: true })
+          .eq("topic_id", id)
+          .eq("status", "active")
+          .or(`valid_until.is.null,valid_until.gt.${at}`);
+        unwrap(result, "count findings by topic");
+        return [id, result.count ?? 0] as const;
+      }),
+    );
+    for (const [id, count] of counted) if (count > 0) out.set(id, count);
   }
   return out;
 }

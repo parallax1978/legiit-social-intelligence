@@ -1,68 +1,27 @@
 import "server-only";
 import { describeError } from "@/lib/errors";
 import { logEvent } from "@/lib/events";
-import { AUTH_LIMITS, buckets, takeLimit } from "@/lib/limits/rate";
+import { normalizeReferralCode } from "@/lib/auth/proxy-helpers";
 import { svc } from "@/lib/supabase/service";
 
 /**
  * Referral bookkeeping: counting visits to a referral link, remembering who referred a new
  * account, and marking the referral as verified once that account has confirmed its email.
  * Nothing here may ever block or fail the request it runs in, so no function throws.
+ *
+ * The cookie name, the code format and the visit counter live in `@/lib/auth/proxy-helpers`
+ * (the proxy uses them and must not import this server-only module); they are re-exported here.
  */
 
-/** Cookie that carries the referral code from the first visit to the sign-up form. */
-export const REFERRAL_COOKIE = "li_ref";
-export const REFERRAL_COOKIE_MAX_AGE_SECONDS = 60 * 60 * 24 * 30;
+export { REFERRAL_COOKIE, REFERRAL_COOKIE_MAX_AGE_SECONDS, normalizeReferralCode, recordReferralVisit } from "@/lib/auth/proxy-helpers";
 
-/** Same alphabet as intel.new_referral_code(): 8 characters, no look-alikes. */
-const REFERRAL_CODE = /^[ABCDEFGHJKMNPQRSTUVWXYZ23456789]{8}$/;
-
-/** A well-formed referral code in its stored spelling, or null. Does not check that it exists. */
-export function normalizeReferralCode(raw: unknown): string | null {
-  if (typeof raw !== "string") return null;
-  const code = raw.trim().toUpperCase();
-  return REFERRAL_CODE.test(code) ? code : null;
-}
-
+/** The account behind a referral code. Closed accounts refer nobody. */
 async function referrerOf(code: string): Promise<string | null> {
-  const { data, error } = await svc().from("profiles").select("user_id").eq("referral_code", code).maybeSingle();
+  const { data, error } = await svc().from("profiles").select("*").eq("referral_code", code).maybeSingle();
   if (error || !data) return null;
-  return data.user_id;
-}
-
-/**
- * Count one visit to a referral link (intel.referral_visits, one row per code and UTC day).
- * At most a few per visitor address per hour are counted; unknown codes are ignored.
- */
-export async function recordReferralVisit(code: string, ip: string): Promise<void> {
-  try {
-    const normalized = normalizeReferralCode(code);
-    if (!normalized) return;
-    const limit = await takeLimit(buckets.referralVisitIp(ip), AUTH_LIMITS.referralVisitPerIp);
-    if (!limit.allowed) return;
-    if (!(await referrerOf(normalized))) return;
-
-    const db = svc();
-    const day = new Date().toISOString().slice(0, 10);
-    const inserted = await db.from("referral_visits").insert({ code: normalized, day, visits: 1 });
-    if (!inserted.error || inserted.error.code !== "23505") return;
-
-    // Today's row exists: add one, without losing a visit that is counted at the same moment.
-    for (let attempt = 0; attempt < 4; attempt += 1) {
-      const current = await db.from("referral_visits").select("visits").eq("code", normalized).eq("day", day).maybeSingle();
-      if (current.error || !current.data) return;
-      const updated = await db
-        .from("referral_visits")
-        .update({ visits: current.data.visits + 1 })
-        .eq("code", normalized)
-        .eq("day", day)
-        .eq("visits", current.data.visits)
-        .select("visits");
-      if (updated.error || (updated.data ?? []).length > 0) return;
-    }
-  } catch {
-    // Counting is best effort.
-  }
+  // closed_at comes from migration 0010, newer than the generated database types.
+  const closedAt: unknown = (data as Record<string, unknown>).closed_at;
+  return closedAt ? null : data.user_id;
 }
 
 /**

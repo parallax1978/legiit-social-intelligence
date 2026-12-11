@@ -88,10 +88,23 @@ async function scheduleAgent(agent: DueAgent, now: Date): Promise<boolean> {
       maxAttempts: 2,
     },
   );
-  const next = new Date(now.getTime() + Math.max(agent.interval_minutes, 1) * 60_000);
+  const next = nextRunAfter(agent.next_run_at, agent.interval_minutes, now);
   const update = svc().from("agents").update({ last_run_at: now.toISOString(), next_run_at: next.toISOString() }).eq("key", agent.key);
   const unchanged = agent.next_run_at === null ? update.is("next_run_at", null) : update.eq("next_run_at", agent.next_run_at);
   return unwrapRows(await unchanged.select("key"), "advance an agent's schedule").length === 1;
+}
+
+/**
+ * The next slot on the agent's own grid: one interval after the slot it was due at, skipping slots
+ * already in the past. Counting from the due time (not from when the tick ran) keeps an hourly
+ * agent on its hour instead of drifting later with every late tick.
+ */
+export function nextRunAfter(previous: string | null, intervalMinutes: number, now: Date): Date {
+  const step = Math.max(intervalMinutes, 1) * 60_000;
+  const due = previous === null ? Number.NaN : Date.parse(previous);
+  if (!Number.isFinite(due) || due > now.getTime()) return new Date(now.getTime() + step);
+  const missed = Math.floor((now.getTime() - due) / step) + 1;
+  return new Date(due + missed * step);
 }
 
 function countOf(value: unknown): number {

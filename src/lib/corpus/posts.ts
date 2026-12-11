@@ -303,12 +303,14 @@ export async function setTopicRelevance(items: readonly TopicRelevanceItem[], op
   const topicIds = [...new Set([...best.values()].map((r) => r.topic_id))];
   const postIds = [...new Set([...best.values()].map((r) => r.post_id))];
   const existing = await mapChunks(postIds, IN_CHUNK, async (part) =>
-    unwrap(await db.from("post_topics").select("post_id, topic_id, relevance").in("post_id", part).in("topic_id", topicIds), "load topic relevance") ?? [],
+    unwrap(await db.from("post_topics").select("post_id, topic_id, relevance, reason").in("post_id", part).in("topic_id", topicIds), "load topic relevance") ?? [],
   );
   const stored = new Map<string, number>();
+  const storedReason = new Map<string, string>();
   for (const row of existing) {
     const relevance = toNumber(row.relevance);
     if (relevance !== null) stored.set(`${row.post_id}:${row.topic_id}`, relevance);
+    if (typeof row.reason === "string" && row.reason !== "") storedReason.set(`${row.post_id}:${row.topic_id}`, row.reason);
   }
 
   const assessedAt = (opts.now ?? new Date()).toISOString();
@@ -317,7 +319,8 @@ export async function setTopicRelevance(items: readonly TopicRelevanceItem[], op
       const before = stored.get(key);
       return before === undefined || relevanceConfidence(row.relevance) >= relevanceConfidence(before);
     })
-    .map(([, row]) => ({ ...row, assessed_at: assessedAt }));
+    // A judgement that gives no reason keeps the reason an earlier judgement recorded.
+    .map(([key, row]) => ({ ...row, reason: row.reason ?? storedReason.get(key) ?? null, assessed_at: assessedAt }));
   await mapChunks(rows, WRITE_CHUNK, async (part) => {
     unwrap(await db.from("post_topics").upsert(part, { onConflict: "post_id,topic_id" }), "store topic relevance");
     return [];

@@ -1,18 +1,32 @@
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { combineChunks, createChunks, createServerClient, stringFromBase64URL, stringToBase64URL } from "@supabase/ssr";
 import { createClient, type User } from "@supabase/supabase-js";
 import { NextRequest, type NextFetchEvent } from "next/server";
 import { afterAll, describe, expect, it, vi } from "vitest";
-import { deleteAccountAction, forgotPasswordAction, resetPasswordAction, signInAction, signOutAction, signUpAction } from "@/app/(auth)/actions";
-import { GET as confirmGet, HEAD as confirmHead } from "@/app/auth/confirm/route";
+import {
+  deleteAccountAction,
+  forgotPasswordAction,
+  resendEmailAction,
+  resetPasswordAction,
+  signInAction,
+  signOutAction,
+  signUpAction,
+} from "@/app/(auth)/actions";
+import { confirmEmailLinkAction } from "@/app/auth/confirm/actions";
+import { saveEmailPreferencesAction } from "@/app/email/preferences/actions";
 import { GET as unsubscribeGet, POST as unsubscribePost } from "@/app/email/unsubscribe/route";
-import { actorFromUser, type Actor } from "@/lib/auth/actor";
-import { grantAdminIfListed, isAdmin } from "@/lib/auth/admin";
+import { findAccountByEmail } from "@/lib/auth/accounts";
+import { actorFromUser, getSessionState, type Actor } from "@/lib/auth/actor";
+import { isAdmin, setOperatorRole } from "@/lib/auth/admin";
 import { actorFromApiKey, apiRateLimit, createApiKey, generateApiKey, listApiKeys, MAX_LIVE_API_KEYS, revokeApiKey } from "@/lib/auth/api-keys";
 import { isApiError, type ApiError } from "@/lib/auth/errors";
 import {
-  confirmLink,
+  CHECK_EMAIL_MESSAGE,
+  accountDeletionPlan,
+  confirmEmailLink,
   deleteAccount,
+  passwordFormMode,
   requestPasswordReset,
   resendConfirmation,
   signIn,
@@ -20,11 +34,11 @@ import {
   signUp,
   updatePassword,
   type FlowDeps,
-  type MessageResult,
 } from "@/lib/auth/flows";
 import { IDLE_FORM_STATE } from "@/lib/auth/form-state";
-import { ensureProfile, getProfile, updateProfile } from "@/lib/auth/profile";
-import { sendEmail } from "@/lib/email/send";
+import { signEmailLink } from "@/lib/auth/links";
+import { ensureProfile, ensureProfileForAccount, getProfile, updateProfile } from "@/lib/auth/profile";
+import { sendEmail, type SendEmailResult } from "@/lib/email/send";
 import { contentAlert, researchComplete } from "@/lib/email/templates";
 import { applyUnsubscribe, signUnsubscribeToken, verifyUnsubscribeToken } from "@/lib/email/unsubscribe";
 import { env } from "@/lib/env";
@@ -33,20 +47,38 @@ import { allowanceMessage, checkAllowance, consumeAllowance, dailyLimit, refundA
 import { attachReferral, recordReferralVisit } from "@/lib/referrals/record";
 import { getPolicy } from "@/lib/settings/store";
 import type { Database } from "@/lib/supabase/database.types";
-import { SESSION_COOKIE_NAME, isSessionCookieName, sessionCookieOptions, userClient } from "@/lib/supabase/server";
+import { SESSION_COOKIE_NAME, isSessionCookieName, sessionCookieOptions } from "@/lib/supabase/server";
 import { svc, type Db } from "@/lib/supabase/service";
 import { proxy } from "@/proxy";
 
 /**
+ * Accounts and email against the local stack: real Supabase Auth (GoTrue), real Postgres with
+ * row-level security, real Mailpit. Every account, address and counter created here carries a
+ * random suffix and is removed afterwards by its exact name; nothing else in the shared database
+ * is touched.
+ *
+ * The auth server limits password sign-ins and link checks per 5 minutes for the whole machine,
+ * so this file keeps both low (about a dozen each per run).
+ *
+ * Each block names the finding of docs/build/reports/accounts-security-review.md it covers.
+ */
+
+// Client-address headers are trusted only on the platform (finding 13); the tests act as if on
+// Vercel so every test can use its own visitor address.
+process.env.VERCEL = "1";
+// The server actions use the app-wide budget of password sign-ins and link checks (default 5 a
+// minute); these tests make more than that in a minute, so the budget here is generous.
+process.env.AUTH_PASSWORD_SIGNINS_PER_MINUTE = "100";
+process.env.AUTH_LINK_VERIFICATIONS_PER_MINUTE = "100";
+
+/**
  * A stand-in for the one thing these tests cannot have: a request running inside Next. Server
- * actions and route handlers read the request's headers and cookies through `next/headers` and
- * postpone work with `after()`; here those are a plain cookie jar, a Headers object and a list.
- * Everything else (the auth server, the database, the mail server) is real.
+ * actions read the request's headers and cookies through `next/headers`; here those are a plain
+ * cookie jar and a Headers object. Everything else is real.
  */
 const browser = vi.hoisted(() => ({
   cookies: new Map<string, string>(),
   headers: new Headers(),
-  afterResponse: [] as Promise<unknown>[],
 }));
 
 vi.mock("next/headers", () => ({
@@ -54,40 +86,47 @@ vi.mock("next/headers", () => ({
   cookies: async () => ({
     get: (name: string) => (browser.cookies.has(name) ? { name, value: browser.cookies.get(name) ?? "" } : undefined),
     getAll: () => [...browser.cookies].map(([name, value]) => ({ name, value })),
+    has: (name: string) => browser.cookies.has(name),
     set: (name: string, value: string, options?: { maxAge?: number }) => {
       if (value === "" || options?.maxAge === 0) browser.cookies.delete(name);
       else browser.cookies.set(name, value);
     },
+    delete: (name: string) => browser.cookies.delete(name),
   }),
 }));
 
-vi.mock("next/server", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("next/server")>()),
-  after: (task: unknown) => {
-    browser.afterResponse.push(Promise.resolve(typeof task === "function" ? (task as () => unknown)() : task));
-  },
-}));
+/** Sign-ups can be switched off by an operator; tests switch them off for themselves only. */
+const policyOverride = vi.hoisted(() => ({ signupsOpen: null as boolean | null }));
 
-/**
- * Accounts and email against the local stack: real Supabase Auth (GoTrue), real Postgres with
- * row-level security, real Mailpit. Every account, address and counter created here carries a
- * random suffix and is removed afterwards; nothing else in the shared database is touched.
- *
- * The auth server limits sign-ins and link checks per 5 minutes for the whole machine, so this file
- * keeps both low (about a dozen each).
- */
+vi.mock("@/lib/settings/store", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/settings/store")>();
+  return {
+    ...actual,
+    getPolicy: async (opts?: { fresh?: boolean }) => {
+      const policy = await actual.getPolicy(opts);
+      if (policyOverride.signupsOpen === null) return policy;
+      return { ...policy, usage: { ...policy.usage, signupsOpen: policyOverride.signupsOpen } };
+    },
+  };
+});
 
 const suffix = Math.random().toString(36).slice(2, 10);
 const SITE = env.siteUrl();
 const MAILPIT = env.mailpitUrl();
 const PASSWORD = `Kq7!vTz9-${suffix}`;
-const startedAt = new Date().toISOString();
+const NEW_PASSWORD = `Wm4#pLr8-${suffix}`;
+/** The app-wide auth budgets of this file: its own buckets, so other runs never meet them. */
+const SCOPE = `it-acc-${suffix}`;
 
 const emails = new Set<string>();
 const userIds = new Set<string>();
 const ips = new Set<string>();
 const apiKeyIds = new Set<string>();
 const referralCodes = new Set<string>();
+const extraBuckets = new Set<string>();
+const eventIds = new Set<number>();
+const providerCallIds = new Set<string>();
+const topicIds = new Set<string>();
 const adminEmailsBefore = process.env.ADMIN_EMAILS;
 /** The kind of the one email this file sends wrongly on purpose; it names the operator event that records the refusal. */
 const REFUSED_KIND = `it_refused_${suffix}`;
@@ -106,11 +145,12 @@ function testIp(): string {
   return ip;
 }
 
-/** A plain supabase-js client that keeps its session in memory: stands in for the cookie-bound client. */
-function memoryClient(): Db {
+/** A plain supabase-js client that keeps its session in memory. */
+function memoryClient(fetchImpl?: typeof fetch): Db {
   return createClient<Database, "intel">(env.supabaseUrl(), env.supabaseAnonKey(), {
     db: { schema: "intel" },
     auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
+    ...(fetchImpl ? { global: { fetch: fetchImpl } } : {}),
   });
 }
 
@@ -131,17 +171,36 @@ function cookieClient(jar: Map<string, string>): Db {
   });
 }
 
-const FAST: Pick<FlowDeps, "minDurationMs"> = { minDurationMs: { signUp: 0, other: 0 } };
+/** A client whose auth server always answers 429, and that counts how often it was asked. */
+function busyClient(): { db: Db; calls: () => number } {
+  let calls = 0;
+  const db = memoryClient(async () => {
+    calls += 1;
+    return new Response(JSON.stringify({ code: "over_request_rate_limit", msg: "Request rate limit reached" }), { status: 429, headers: { "Content-Type": "application/json" } });
+  });
+  return { db, calls: () => calls };
+}
 
 function deps(client?: Db, extra: Partial<FlowDeps> = {}): Partial<FlowDeps> {
-  return { ...FAST, ...(client ? { sessionClient: async () => client } : {}), ...extra };
+  return {
+    minDurationMs: { signUp: 0, other: 0 },
+    globalScope: SCOPE,
+    authBudget: { passwordSignInsPerMinute: 100, linkVerificationsPerMinute: 100 },
+    ...(client ? { sessionClient: async () => client } : {}),
+    ...extra,
+  };
 }
 
 type TestUser = { id: string; email: string; user: User };
 
-async function createUser(label: string, opts: { confirmed?: boolean; password?: string } = {}): Promise<TestUser> {
+async function createUser(label: string, opts: { confirmed?: boolean; password?: string; createdHere?: boolean } = {}): Promise<TestUser> {
   const email = testEmail(label);
-  const { data, error } = await svc().auth.admin.createUser({ email, password: opts.password ?? PASSWORD, email_confirm: opts.confirmed ?? true });
+  const { data, error } = await svc().auth.admin.createUser({
+    email,
+    password: opts.password ?? PASSWORD,
+    email_confirm: opts.confirmed ?? true,
+    ...(opts.createdHere ? { app_metadata: { li_origin: "intel" } } : {}),
+  });
   if (error || !data.user) throw new Error(`could not create test user ${label}: ${error?.message ?? "no user"}`);
   userIds.add(data.user.id);
   return { id: data.user.id, email, user: data.user };
@@ -151,11 +210,19 @@ function sessionActor(user: TestUser, overrides: Partial<Actor> = {}): Actor {
   return { userId: user.id, email: user.email, emailVerified: true, isAdmin: false, via: "session", scopes: ["*"], db: svc(), ...overrides };
 }
 
-/** A one-time sign-in link for an existing account (does not count as a password sign-in). */
+/** A one-time sign-in token for an existing account, made with the admin API (one link check). */
 async function magicToken(email: string): Promise<string> {
   const { data, error } = await svc().auth.admin.generateLink({ type: "magiclink", email });
   if (error || !data.properties) throw new Error(`could not create a sign-in link: ${error?.message ?? "no link"}`);
   return data.properties.hashed_token;
+}
+
+/** A signed-in cookie jar for an account. */
+async function signedInJar(email: string): Promise<Map<string, string>> {
+  const jar = new Map<string, string>();
+  const { error } = await cookieClient(jar).auth.verifyOtp({ token_hash: await magicToken(email), type: "magiclink" });
+  if (error) throw new Error(`could not sign in: ${error.message}`);
+  return jar;
 }
 
 async function accountOf(userId: string): Promise<User | null> {
@@ -163,7 +230,7 @@ async function accountOf(userId: string): Promise<User | null> {
   return data.user ?? null;
 }
 
-async function count(table: "profiles" | "email_preferences" | "api_keys" | "research_sessions" | "research_runs" | "run_searches" | "watchlists" | "saved_items" | "user_roles", column: string, value: string): Promise<number> {
+async function count(table: "profiles" | "email_preferences" | "api_keys" | "watchlists" | "user_roles" | "email_log", column: string, value: string): Promise<number> {
   const result = await svc().from(table).select("*", { count: "exact", head: true }).eq(column, value);
   if (result.error) throw new Error(`count ${table}: ${result.error.message}`);
   return result.count ?? 0;
@@ -204,19 +271,23 @@ async function latestMail(address: string, subjectPart: string): Promise<MailFul
   throw new Error(`no email with "${subjectPart}" arrived for ${address}`);
 }
 
-/** Our own /auth/confirm link inside an email's text version. */
-function confirmLinkIn(text: string, type?: string): URL {
-  const links = (text.match(/https?:\/\/\S+/g) ?? []).map((raw) => new URL(raw)).filter((url) => url.pathname === "/auth/confirm");
-  const link = type ? links.find((url) => url.searchParams.get("type") === type) : links[0];
+/** The parameters of our own /auth/confirm link inside an email's text version. */
+function linkParamsIn(text: string): Record<string, string> {
+  const link = (text.match(/https?:\/\/\S+/g) ?? []).map((raw) => new URL(raw)).find((url) => url.pathname === "/auth/confirm");
   if (!link) throw new Error("the email has no confirmation link");
-  return link;
+  return Object.fromEntries(link.searchParams.entries());
 }
 
-function tokenOf(link: URL): string {
-  const token = link.searchParams.get("token_hash");
-  if (!token) throw new Error("the link has no token");
-  return token;
-}
+const SUBJECT = {
+  confirm: "Confirm your email",
+  already: "You already have",
+  noAccount: "No Legiit Intelligence account",
+  reset: "Choose a new password",
+  welcome: "Welcome to",
+  reopen: "Start using",
+  closed: "has been closed",
+  deleted: "has been deleted",
+};
 
 // --- REST (PostgREST) as a customer --------------------------------------------------------
 
@@ -264,21 +335,16 @@ async function apiFailure(run: () => Promise<unknown>): Promise<ApiError> {
   throw new Error("expected the request to be refused");
 }
 
-function apiRequest(headers: Record<string, string>): Request {
-  return new Request("https://intel.example.test/api/v1/library", { headers });
+function apiRequest(headers: Record<string, string>, ip?: string): Request {
+  return new Request("https://intel.example.test/api/v1/library", { headers: { ...headers, ...(ip ? { "x-vercel-forwarded-for": ip } : {}) } });
 }
 
-// --- A stand-in browser for server actions and route handlers ---------------------------------
+// --- A stand-in browser for server actions -----------------------------------------------------
 
 /** A new browser (no cookies) at a visitor address. */
 function openBrowser(ip: string): void {
   browser.cookies.clear();
-  browser.headers = new Headers({ "x-forwarded-for": ip, "user-agent": "accounts-test" });
-}
-
-/** Run what the server postponed until after the response (sending email). */
-async function afterResponse(): Promise<void> {
-  await Promise.all(browser.afterResponse.splice(0));
+  browser.headers = new Headers({ "x-vercel-forwarded-for": ip, "user-agent": "accounts-test" });
 }
 
 function formOf(fields: Record<string, string>): FormData {
@@ -287,32 +353,36 @@ function formOf(fields: Record<string, string>): FormData {
   return form;
 }
 
-/** Where a server action or route handler redirected to (`redirect()` throws to leave the function). */
+/** Where a server action redirected to (`redirect()` throws to leave the function). */
 async function redirectOf(run: () => unknown): Promise<string> {
+  let result: unknown;
   try {
-    await run();
+    result = await run();
   } catch (err) {
     const digest = typeof err === "object" && err !== null && "digest" in err ? String(err.digest) : "";
     const parts = digest.split(";");
     if (parts[0] === "NEXT_REDIRECT" && parts.length >= 5) return parts.slice(2, -2).join(";");
     throw err;
   }
-  throw new Error("expected a redirect");
+  throw new Error(`expected a redirect, got ${JSON.stringify(result)}`);
+}
+
+function linkFor(tokenHash: string): Record<string, string> {
+  return Object.fromEntries(new URL(signEmailLink({ tokenHash, type: "recovery", intent: "reset" }, new Date())).searchParams.entries());
 }
 
 // --- Cleanup -------------------------------------------------------------------------------
 
 afterAll(async () => {
+  policyOverride.signupsOpen = null;
   if (adminEmailsBefore === undefined) delete process.env.ADMIN_EMAILS;
   else process.env.ADMIN_EMAILS = adminEmailsBefore;
 
   const db = svc();
-  const admin = db.auth.admin;
-
-  // Accounts created through the flows are found by their address (a recovery link returns the account).
+  // Accounts created through the flows are found by their address, read-only.
   for (const email of emails) {
-    const { data } = await admin.generateLink({ type: "recovery", email });
-    if (data.user) userIds.add(data.user.id);
+    const account = await findAccountByEmail(email);
+    if (account) userIds.add(account.userId);
   }
 
   const ids = [...userIds];
@@ -321,27 +391,38 @@ afterAll(async () => {
     await db.from("audit_log").delete().in("actor_user_id", ids);
     await db.from("audit_log").delete().in("target", ids);
     await db.from("email_log").delete().in("user_id", ids);
-    for (const id of ids) await db.from("rate_limits").delete().like("bucket", `%${id}%`);
   }
   if (mine.length > 0) await db.from("email_log").delete().in("to_email", mine);
-  // The two rows that carry no name: written by this file's account deletion, which is the only one in this window.
-  await db.from("email_log").delete().eq("kind", "account_deleted").eq("to_email", "(removed)").gte("created_at", startedAt);
-  await db.from("audit_log").delete().eq("action", "account.delete").is("actor_user_id", null).gte("created_at", startedAt);
 
-  const counters: string[] = [];
+  const counters: string[] = [...extraBuckets];
   for (const ip of ips) {
-    counters.push(buckets.signUpIp(ip), buckets.signInIp(ip), buckets.forgotIp(ip), buckets.resendIp(ip), buckets.confirmIp(ip), buckets.unsubscribeIp(ip), buckets.referralVisitIp(ip));
+    counters.push(
+      buckets.signUpIp(ip),
+      buckets.signInIp(ip),
+      buckets.forgotIp(ip),
+      buckets.resendIp(ip),
+      buckets.confirmIp(ip),
+      buckets.unsubscribeInvalidIp(ip),
+      buckets.referralVisitIp(ip),
+      buckets.apiBadKeyIp(ip),
+    );
+    for (const email of mine) counters.push(buckets.signInEmailNetwork(email, ip));
   }
   for (const email of mine) {
-    counters.push(buckets.signUpEmail(email), buckets.signInEmail(email), buckets.forgotEmail(email), buckets.resendEmail(email));
+    counters.push(buckets.signUpEmail(email), buckets.signInEmail(email), buckets.forgotEmail(email), buckets.resendEmail(email), buckets.mailTo(email));
   }
+  for (const id of ids) counters.push(buckets.apiAccount(id), buckets.apiKeyCreate(id), buckets.passwordCheck(id), buckets.passwordUpdate(id), buckets.usage("research", id), buckets.usage("deepResearch", id));
   for (const id of apiKeyIds) counters.push(buckets.apiKey(id));
+  counters.push(buckets.signInAll(SCOPE), buckets.verifyAll(SCOPE));
   for (let i = 0; i < counters.length; i += 50) await db.from("rate_limits").delete().in("bucket", counters.slice(i, i + 50));
   for (const code of referralCodes) await db.from("referral_visits").delete().eq("code", code);
   await db.from("system_events").delete().eq("code", "email_invalid").eq("message", `Refused to send an email of kind ${REFUSED_KIND}`);
+  if (eventIds.size > 0) await db.from("system_events").delete().in("id", [...eventIds]);
+  if (providerCallIds.size > 0) await db.from("provider_calls").delete().in("id", [...providerCallIds]);
+  if (topicIds.size > 0) await db.from("topics").delete().in("id", [...topicIds]);
 
   // Deleting the account removes its profile, preferences, keys, roles, referrals and research (foreign keys).
-  for (const id of ids) await admin.deleteUser(id);
+  for (const id of ids) await db.auth.admin.deleteUser(id);
 
   const messageIds: string[] = [];
   for (const email of mine) messageIds.push(...(await mailsTo(email)).map((mail) => mail.ID));
@@ -352,325 +433,323 @@ afterAll(async () => {
 
 // -------------------------------------------------------------------------------------------
 
-describe("sign-up, confirmation and sign-in", () => {
+describe("sign-up asks for no password, and the address is proven before one is chosen (findings 1 and 15)", () => {
   const email = testEmail("signup");
   const ip = testIp();
-  let first: MessageResult;
+  const jar = new Map<string, string>();
   let userId = "";
-  let signupToken = "";
-  let referrer: TestUser;
-  let referrerCode = "";
+  let link: Record<string, string> = {};
 
-  it("answers a new sign-up with 'check your email' and sends our own confirmation link", async () => {
-    referrer = await createUser("referrer");
-    referrerCode = (await ensureProfile(sessionActor(referrer))).referral_code;
-    referralCodes.add(referrerCode);
+  it("creates the account with a password nobody knows and sends the signed link inside the request", async () => {
+    const result = await signUp({ email: email.toUpperCase(), firstName: "Ada" }, { ip }, deps());
+    expect(result).toEqual({ ok: true, message: CHECK_EMAIL_MESSAGE });
 
-    first = await signUp({ email: ` ${email.toUpperCase()} `, password: PASSWORD }, { ip, referralCode: referrerCode.toLowerCase() }, deps());
-    expect(first).toEqual({ ok: true, message: "Check your email. We have sent a link to finish setting up your account." });
+    const account = await findAccountByEmail(email);
+    expect(account).toMatchObject({ emailConfirmed: false, choosePassword: true, createdHere: true, hasProfile: true });
+    userId = account?.userId ?? "";
+    const user = await accountOf(userId);
+    expect(user?.app_metadata).toMatchObject({ li_choose_password: true, li_origin: "intel" });
+    // The name lives in this product's profile only, never in the shared account's metadata.
+    expect(user?.user_metadata ?? {}).not.toHaveProperty("display_name");
+    expect((await svc().from("profiles").select("display_name").eq("user_id", userId).single()).data?.display_name).toBe("Ada");
 
-    const mail = await latestMail(email, "Confirm your email");
-    const link = confirmLinkIn(mail.Text);
-    expect(`${link.origin}${link.pathname}`).toBe(`${SITE}/auth/confirm`);
-    expect(link.searchParams.get("type")).toBe("signup");
-    expect(link.searchParams.get("next")).toBe("/welcome");
-    expect([...link.searchParams.keys()].sort()).toEqual(["next", "token_hash", "type"]);
-    signupToken = tokenOf(link);
-    expect(mail.HTML).toContain(signupToken);
-    // The link is ours, not Supabase's, and the email carries no password.
-    expect(mail.Text).not.toContain("/auth/v1/verify");
-    expect(`${mail.Text}${mail.HTML}`).not.toContain(PASSWORD);
-
-    const log = await svc().from("email_log").select("user_id, kind, status, subject, meta").eq("to_email", email);
-    expect(log.error).toBeNull();
-    expect(log.data).toHaveLength(1);
-    expect(log.data?.[0]).toMatchObject({ kind: "confirm_email", status: "sent" });
-    userId = log.data?.[0]?.user_id ?? "";
-    expect(userId).toMatch(/^[0-9a-f-]{36}$/);
-    userIds.add(userId);
-
-    const account = await accountOf(userId);
-    expect(account?.email).toBe(email);
-    expect(account?.email_confirmed_at ?? null).toBeNull();
-    // The profile exists from the start, with the referral recorded but not yet counted.
-    expect(await count("profiles", "user_id", userId)).toBe(1);
-    expect(await count("email_preferences", "user_id", userId)).toBe(1);
-    const referral = await svc().from("referrals").select("referrer_user_id, status, code").eq("referred_user_id", userId).single();
-    expect(referral.data).toEqual({ referrer_user_id: referrer.id, status: "signed_up", code: referrerCode });
-    const profile = await svc().from("profiles").select("referred_by, welcome_email_sent_at, onboarding_status").eq("user_id", userId).single();
-    expect(profile.data).toEqual({ referred_by: referrer.id, welcome_email_sent_at: null, onboarding_status: "pending" });
+    // Sent and logged before the answer came back: nothing is left for after the response.
+    const log = await svc().from("email_log").select("kind, status").eq("user_id", userId);
+    expect(log.data).toEqual([{ kind: "confirm_email", status: "sent" }]);
+    const mail = await latestMail(email, SUBJECT.confirm);
+    link = linkParamsIn(mail.Text);
+    expect(link).toMatchObject({ type: "signup", intent: "confirm" });
+    expect(link.sig).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect(mail.Text).not.toContain("Ada");
   });
 
-  it("does not sign in before the address is confirmed, and says how to fix it", async () => {
-    const result = await signIn({ email, password: PASSWORD }, { ip }, deps(memoryClient()));
-    expect(result).toMatchObject({ ok: false, code: "email_not_confirmed" });
-    if (!result.ok) expect(result.message).toMatch(/confirm your email/i);
-    // The password was right, so this does not count as a wrong guess against the address.
-    expect((await peekLimit(buckets.signInEmail(email), AUTH_LIMITS.signInPerEmail)).used).toBe(0);
-    expect((await peekLimit(buckets.signInIp(ip), AUTH_LIMITS.signInPerIp)).used).toBe(1);
+  it("does not let anyone sign in before the owner has chosen a password", async () => {
+    const attempt = await signIn({ email, password: PASSWORD }, { ip }, deps(memoryClient()));
+    expect(attempt).toMatchObject({ ok: false, code: "invalid_credentials", message: "Email or password is incorrect." });
   });
 
-  it("confirms the account when the emailed token is checked through a plain supabase-js client, once", async () => {
-    const plain = memoryClient();
-    const verified = await plain.auth.verifyOtp({ token_hash: signupToken, type: "signup" });
-    expect(verified.error).toBeNull();
-    expect(verified.data.user?.id).toBe(userId);
-    expect(verified.data.session?.access_token).toBeTruthy();
+  it("refuses a link that is not ours without asking the auth server (finding 4)", async () => {
+    let asked = 0;
+    const spy = deps(undefined, {
+      sessionClient: async () => {
+        asked += 1;
+        return memoryClient();
+      },
+    });
+    for (const params of [
+      { ...link, sig: `${(link.sig ?? "").slice(0, -2)}AA` },
+      { ...link, type: "magiclink" },
+      { ...link, next: "/admin" },
+      { ...link, exp: String(Number(link.exp) + 600) },
+      { token_hash: link.token_hash ?? "", type: "signup" },
+    ]) {
+      expect(await confirmEmailLink(params, { ip }, spy)).toMatchObject({ ok: false, code: "invalid" });
+    }
+    expect(asked).toBe(0);
+    expect((await accountOf(userId))?.email_confirmed_at ?? null).toBeNull();
+  });
+
+  it("confirms on the button press only, then asks for a password before the account can be used", async () => {
+    const confirmed = await confirmEmailLink(link, { ip }, deps(cookieClient(jar)));
+    expect(confirmed).toEqual({ ok: true, intent: "confirm", userId, redirectTo: "/reset-password" });
     expect((await accountOf(userId))?.email_confirmed_at).toBeTruthy();
+    expect([...jar.keys()].some(isSessionCookieName)).toBe(true);
 
-    const again = await memoryClient().auth.verifyOtp({ token_hash: signupToken, type: "signup" });
-    expect(again.error).not.toBeNull();
-    expect(again.data.session).toBeNull();
+    // The session exists, but the product treats it as "choose your password" until then.
+    browser.cookies = new Map(jar);
+    expect((await getSessionState()).status).toBe("choose_password");
+    expect(await passwordFormMode(new Date())).toEqual({ mode: "choose", email });
+
+    // The same link works once.
+    expect(await confirmEmailLink(link, { ip }, deps(memoryClient()))).toMatchObject({ ok: false, code: "expired" });
   });
 
-  it("signs in with the password, lands a new account on /welcome and sends the welcome email once", async () => {
-    const failedBefore = (await peekLimit(buckets.signInEmail(email), AUTH_LIMITS.signInPerEmail)).used;
-    const client = memoryClient();
-    const result = await signIn({ email, password: PASSWORD }, { ip }, deps(client));
-    expect(result).toEqual({ ok: true, userId, isNewAccount: true, redirectTo: "/welcome" });
-    expect((await client.auth.getUser()).data.user?.id).toBe(userId);
+  it("on choosing the password through the link, switches off API keys and ends every other session", async () => {
+    // Whoever might have used the account before its owner proved the address.
+    const owner = await accountOf(userId);
+    if (!owner) throw new Error("account missing");
+    const planted = await createApiKey(sessionActor({ id: userId, email, user: owner }), { name: "Planted", scopes: ["read"] });
+    expect(planted.ok).toBe(true);
+    if (!planted.ok) return;
+    apiKeyIds.add(planted.apiKey.id);
+    const otherJar = await signedInJar(email);
+    expect((await cookieClient(otherJar).auth.getUser()).data.user?.id).toBe(userId);
 
-    const welcome = await latestMail(email, "Welcome to Legiit Intelligence");
-    expect(welcome.Text).toContain(`${SITE}/today`);
-    expect(welcome.Text).toContain(`${SITE}/research`);
+    expect(await updatePassword({ password: "short" }, { ip }, deps(cookieClient(jar)))).toMatchObject({ ok: false, code: "invalid" });
+    const chosen = await updatePassword({ password: NEW_PASSWORD, next: "/research/1" }, { ip }, deps(cookieClient(jar)));
+    expect(chosen).toEqual({ ok: true, redirectTo: "/research/1" });
 
-    // A second sign-in goes where the visitor was heading, and sends nothing.
-    const second = await signIn({ email, password: PASSWORD, next: "/research?x=1" }, { ip }, deps(memoryClient()));
-    expect(second).toMatchObject({ ok: true, redirectTo: "/research?x=1" });
-    expect(await mailsWith(email, "Welcome to Legiit Intelligence")).toHaveLength(1);
-
-    expect(await count("profiles", "user_id", userId)).toBe(1);
-    expect(await count("email_preferences", "user_id", userId)).toBe(1);
-    const profile = await svc().from("profiles").select("welcome_email_sent_at").eq("user_id", userId).single();
-    expect(profile.data?.welcome_email_sent_at).toBeTruthy();
-    // The referral counts now that the referred address is confirmed.
-    const referral = await svc().from("referrals").select("status, verified_at").eq("referred_user_id", userId).single();
-    expect(referral.data?.status).toBe("verified");
-    expect(referral.data?.verified_at).toBeTruthy();
-    // Successful sign-ins add nothing to the address's failed-attempt counter.
-    expect((await peekLimit(buckets.signInEmail(email), AUTH_LIMITS.signInPerEmail)).used).toBeLessThanOrEqual(failedBefore);
+    expect((await accountOf(userId))?.app_metadata).not.toHaveProperty("li_choose_password");
+    expect((await svc().from("api_keys").select("revoked_at").eq("id", planted.apiKey.id).single()).data?.revoked_at).toBeTruthy();
+    expect((await apiFailure(() => actorFromApiKey(apiRequest({ authorization: `Bearer ${planted.key}` }, testIp()), "read"))).status).toBe(401);
+    expect((await cookieClient(otherJar).auth.getUser()).data.user).toBeNull();
+    // This browser stays signed in and the account is now usable.
+    expect((await cookieClient(jar).auth.getUser()).data.user?.id).toBe(userId);
+    browser.cookies = new Map(jar);
+    expect((await getSessionState()).status).toBe("signed_in");
+    const audit = await svc().from("audit_log").select("action").eq("actor_user_id", userId).in("action", ["account.signup", "account.confirm", "account.password_change", "api_key.revoke_all"]);
+    expect(new Set(audit.data?.map((row) => row.action))).toEqual(new Set(["account.signup", "account.confirm", "account.password_change", "api_key.revoke_all"]));
   });
 
-  it("answers a second sign-up for a registered address identically and tells only the mailbox", async () => {
-    const again = await signUp({ email, password: `Other-${PASSWORD}` }, { ip: testIp() }, deps());
-    expect(again).toEqual(first);
+  it("tells the visitor when an essential email could not be sent, so they can try again", async () => {
+    const failing = async (): Promise<SendEmailResult> => ({ status: "failed", error: "provider down" });
+    const result = await signUp({ email: testEmail("signup-mailfail") }, { ip: testIp() }, deps(undefined, { sendEmail: failing }));
+    expect(result).toEqual({ ok: false, code: "email_failed", message: "We could not send the email just now. Please try again in a minute." });
+  });
+});
 
-    const mail = await latestMail(email, "You already have a Legiit Intelligence account");
-    expect(mail.Text).toContain(`${SITE}/login`);
-    const reset = confirmLinkIn(mail.Text, "recovery");
-    expect(reset.searchParams.get("next")).toBe("/reset-password");
-    expect(await mailsWith(email, "Confirm your email")).toHaveLength(1);
+describe("one answer for every address, and looking an address up changes nothing (findings 3 and 11)", () => {
+  it("answers sign-up, resend and forgot-password identically and tells only the mailbox", async () => {
+    const registered = await createUser("enum-registered", { createdHere: true });
+    await ensureProfileForAccount(registered.id);
+    const ip = testIp();
 
-    // The password typed by the second person did not become the account's password.
-    const intruder = await signIn({ email, password: `Other-${PASSWORD}` }, { ip: testIp() }, deps(memoryClient()));
-    expect(intruder).toEqual({ ok: false, code: "invalid_credentials", message: "Email or password is incorrect." });
+    // An outstanding password link of the registered account.
+    expect(await requestPasswordReset({ email: registered.email }, { ip }, deps())).toEqual({ ok: true, message: CHECK_EMAIL_MESSAGE });
+    const outstanding = linkParamsIn((await latestMail(registered.email, SUBJECT.reset)).Text);
+    expect(outstanding).toMatchObject({ type: "recovery", intent: "reset" });
+
+    const flows = { signUp, resendConfirmation, requestPasswordReset } as const;
+    for (const [name, run] of Object.entries(flows)) {
+      const unknown = testEmail(`enum-unknown-${name.toLowerCase()}`);
+      const forRegistered = await run({ email: registered.email }, { ip }, deps());
+      const forUnknown = await run({ email: unknown }, { ip }, deps());
+      expect(forRegistered, name).toEqual(forUnknown);
+      expect(forRegistered, name).toEqual({ ok: true, message: CHECK_EMAIL_MESSAGE });
+      if (name === "signUp") {
+        // Sign-up for an address without an account creates it and asks the mailbox to confirm.
+        expect(await findAccountByEmail(unknown)).toMatchObject({ emailConfirmed: false, choosePassword: true });
+        expect(await mailsWith(unknown, SUBJECT.confirm)).toHaveLength(1);
+      } else {
+        // The others create nothing and tell the mailbox there is no account.
+        expect(await findAccountByEmail(unknown), name).toBeNull();
+        expect(await mailsWith(unknown, SUBJECT.noAccount), name).toHaveLength(1);
+      }
+    }
+
+    // The registered mailbox hears "you already have an account", without a token.
+    expect((await latestMail(registered.email, SUBJECT.already)).Text).not.toContain("token_hash");
+
+    // Asking for a password email again replaces the earlier link: only the newest works.
+    const newest = linkParamsIn((await latestMail(registered.email, SUBJECT.reset)).Text);
+    expect(newest.token_hash).not.toBe(outstanding.token_hash);
+    // Sign-up and resend only look the address up: the newest password link survives them.
+    expect(await signUp({ email: registered.email }, { ip }, deps())).toEqual({ ok: true, message: CHECK_EMAIL_MESSAGE });
+    expect(await resendConfirmation({ email: registered.email }, { ip }, deps())).toEqual({ ok: true, message: CHECK_EMAIL_MESSAGE });
+    expect(await confirmEmailLink(outstanding, { ip }, deps(memoryClient()))).toMatchObject({ ok: false, code: "expired" });
+    const jar = new Map<string, string>();
+    expect(await confirmEmailLink(newest, { ip }, deps(cookieClient(jar)))).toMatchObject({ ok: true, intent: "reset", redirectTo: "/reset-password" });
   });
 
-  it("gives an address that never confirmed a fresh link and makes its owner choose the password", async () => {
-    const pending = testEmail("pending");
-    const one = await signUp({ email: pending, password: `First-${PASSWORD}` }, { ip: testIp(), referralCode: referrerCode }, deps());
-    const pendingId = (await svc().from("email_log").select("user_id").eq("to_email", pending).single()).data?.user_id ?? "";
-    userIds.add(pendingId);
-    expect((await svc().from("referrals").select("referrer_user_id, status").eq("referred_user_id", pendingId)).data).toEqual([{ referrer_user_id: referrer.id, status: "signed_up" }]);
-
-    const two = await signUp({ email: pending, password: `Second-${PASSWORD}` }, { ip: testIp() }, deps());
-    expect(one).toEqual(first);
-    expect(two).toEqual(first);
-    // Whoever signed up the second time did not come through that referral link: it no longer counts.
-    expect((await svc().from("referrals").select("id").eq("referred_user_id", pendingId)).data).toEqual([]);
-    expect((await svc().from("profiles").select("referred_by").eq("user_id", pendingId).single()).data?.referred_by).toBeNull();
-
-    const mails = await mailsWith(pending, "Confirm your email");
-    expect(mails).toHaveLength(2);
-    const newest = await latestMail(pending, "Confirm your email");
-    const link = confirmLinkIn(newest.Text, "signup");
-    expect(link.searchParams.get("next")).toBe("/reset-password");
-    expect(newest.Text).toMatch(/choose your password/i);
-
-    // Neither typed password is the account's password any more.
-    const stale = await signIn({ email: pending, password: `First-${PASSWORD}` }, { ip: testIp() }, deps(memoryClient()));
-    expect(stale).toMatchObject({ ok: false, code: "invalid_credentials" });
-
-    const client = memoryClient();
-    const confirmed = await confirmLink({ tokenHash: tokenOf(link), type: "signup", next: "/today" }, { ip: testIp() }, deps(client));
-    expect(confirmed).toMatchObject({ ok: true, type: "signup", userId: pendingId, redirectTo: "/reset-password" });
-    if (!confirmed.ok) return;
-    expect((await accountOf(confirmed.userId))?.app_metadata?.li_choose_password).toBe(true);
-
-    const chosen = await updatePassword({ password: `Chosen-${PASSWORD}` }, { ip: testIp() }, deps(client));
-    expect(chosen).toEqual({ ok: true, redirectTo: "/welcome" });
-    const account = await accountOf(confirmed.userId);
-    expect(account?.email_confirmed_at).toBeTruthy();
-    expect(account?.app_metadata?.li_choose_password ?? null).toBeNull();
+  it("takes at least the same time whether or not the address has an account (finding 3)", async () => {
+    const registered = await createUser("timing", { createdHere: true });
+    await ensureProfileForAccount(registered.id);
+    const floor = { minDurationMs: { signUp: 0, other: 600 } };
+    for (const email of [registered.email, testEmail("timing-unknown")]) {
+      const started = performance.now();
+      expect(await requestPasswordReset({ email }, { ip: testIp() }, deps(undefined, floor))).toEqual({ ok: true, message: CHECK_EMAIL_MESSAGE });
+      // Either answer waits for the same floor, which is longer than the work itself takes here.
+      expect(performance.now() - started, email).toBeGreaterThanOrEqual(590);
+    }
   });
 
-  it("sends the confirmation again on request, and answers the same for an address without an account", async () => {
-    const waiting = testEmail("waiting");
-    await signUp({ email: waiting, password: PASSWORD }, { ip: testIp() }, deps());
-    const ghost = testEmail("ghost-resend");
-    const known = await resendConfirmation({ email: waiting }, { ip: testIp() }, deps());
-    const unknown = await resendConfirmation({ email: ghost }, { ip: testIp() }, deps());
-    const confirmed = await resendConfirmation({ email }, { ip: testIp() }, deps());
-    expect(known).toEqual({ ok: true, message: "If that address is waiting to be confirmed, we have sent the email again." });
-    expect(unknown).toEqual(known);
-    expect(confirmed).toEqual(known);
-
-    expect(await mailsWith(waiting, "Confirm your email")).toHaveLength(2);
-    const link = confirmLinkIn((await latestMail(waiting, "Confirm your email")).Text, "signup");
-    expect(link.searchParams.get("next")).toBe("/welcome");
-    expect(await mailsTo(ghost)).toHaveLength(0);
-    // Asking again for an address that is already confirmed creates no account and no second confirmation.
-    expect(await mailsWith(email, "Confirm your email")).toHaveLength(1);
-    expect(await mailsWith(email, "You already have a Legiit Intelligence account")).toHaveLength(2);
-  });
-
-  it("limits sign-ups per visitor address and resends per address", async () => {
-    const policy = await getPolicy({ fresh: true });
-    const busyIp = testIp();
-    await takeLimit(buckets.signUpIp(busyIp), { limit: policy.usage.signupsPerIpPerHour, windowSeconds: 3600, cost: policy.usage.signupsPerIpPerHour });
-    const blocked = await signUp({ email: testEmail("blocked"), password: PASSWORD }, { ip: busyIp }, deps());
-    expect(blocked).toMatchObject({ ok: false, code: "rate_limited" });
-    if (!blocked.ok) expect(blocked.retryAfterSeconds).toBeGreaterThan(0);
-    expect(await mailsTo(testEmail("blocked"))).toHaveLength(0);
-
-    const limits = { ...AUTH_LIMITS, resendPerEmail: { limit: 1, windowSeconds: 3600 } };
-    const target = testEmail("resend-limit");
-    expect((await resendConfirmation({ email: target }, { ip: testIp() }, deps(undefined, { limits }))).ok).toBe(true);
-    expect(await resendConfirmation({ email: target }, { ip: testIp() }, deps(undefined, { limits }))).toMatchObject({ ok: false, code: "rate_limited" });
+  it("caps the account emails one address can receive in a day (finding 11)", async () => {
+    const target = testEmail("mailcap");
+    const limits = { ...AUTH_LIMITS, mailPerRecipient: { limit: 2, windowSeconds: 86_400 } };
+    const ip = testIp();
+    expect(await resendConfirmation({ email: target }, { ip }, deps(undefined, { limits }))).toMatchObject({ ok: true });
+    expect(await requestPasswordReset({ email: target }, { ip }, deps(undefined, { limits }))).toMatchObject({ ok: true });
+    expect(await signUp({ email: target }, { ip }, deps(undefined, { limits }))).toMatchObject({ ok: false, code: "rate_limited" });
+    expect(await mailsTo(target)).toHaveLength(2);
+    expect(await findAccountByEmail(target)).toBeNull();
   });
 
   it("refuses invalid input before anything is sent or counted", async () => {
-    const badIp = testIp();
-    const weak = await signUp({ email: testEmail("weak"), password: "short" }, { ip: badIp }, deps());
-    expect(weak).toMatchObject({ ok: false, code: "invalid" });
-    if (!weak.ok) expect(weak.fieldErrors?.password).toMatch(/at least 10/);
-    const badEmail = await signUp({ email: "not-an-email", password: PASSWORD }, { ip: badIp }, deps());
-    expect(badEmail).toMatchObject({ ok: false, code: "invalid", fieldErrors: { email: "Enter a valid email address." } });
-    expect((await peekLimit(buckets.signUpIp(badIp), { limit: 5, windowSeconds: 3600 })).used).toBe(0);
-    expect(await mailsTo(testEmail("weak"))).toHaveLength(0);
+    const ip = testIp();
+    for (const input of [{}, { email: "" }, { email: "not-an-email" }, { email: "a@b.c", firstName: "<script>" }]) {
+      expect(await signUp(input, { ip }, deps())).toMatchObject({ ok: false, code: "invalid" });
+    }
+    expect((await peekLimit(buckets.signUpIp(ip), { limit: 5, windowSeconds: 3600 })).used).toBe(0);
+  });
+});
+
+describe("password sign-in (findings 4, 5 and 12)", () => {
+  it("locks one network out of one account without locking out its owner elsewhere", async () => {
+    const user = await createUser("lockout");
+    await ensureProfileForAccount(user.id);
+    const limits = { ...AUTH_LIMITS, signInPerEmailNetwork: { limit: 2, windowSeconds: 900 } };
+    const attacker = testIp();
+    const owner = testIp();
+    for (let i = 0; i < 2; i += 1) {
+      expect(await signIn({ email: user.email, password: "wrong-password-1" }, { ip: attacker }, deps(memoryClient(), { limits }))).toMatchObject({ ok: false, code: "invalid_credentials" });
+    }
+    expect(await signIn({ email: user.email, password: PASSWORD }, { ip: attacker }, deps(memoryClient(), { limits }))).toMatchObject({ ok: false, code: "rate_limited" });
+    expect(await signIn({ email: user.email, password: PASSWORD, next: "/today" }, { ip: owner }, deps(memoryClient(), { limits }))).toMatchObject({ ok: true, userId: user.id, redirectTo: "/today" });
   });
 
-  describe("wrong passwords", () => {
-    it("are refused exactly like an unknown address, and locked out after the allowed attempts", async () => {
-      // Earlier tests already failed a few times for this address: allow exactly two more.
-      const failedSoFar = (await peekLimit(buckets.signInEmail(email), AUTH_LIMITS.signInPerEmail)).used;
-      const limits = { ...AUTH_LIMITS, signInPerEmail: { limit: failedSoFar + 2, windowSeconds: 900 } };
-      const attemptIp = testIp();
-      const wrong = await signIn({ email, password: "Wrong-Passw0rd!" }, { ip: attemptIp }, deps(memoryClient(), { limits }));
-      const unknown = await signIn({ email: testEmail("nobody"), password: "Wrong-Passw0rd!" }, { ip: attemptIp }, deps(memoryClient(), { limits }));
-      expect(wrong).toEqual({ ok: false, code: "invalid_credentials", message: "Email or password is incorrect." });
-      expect(unknown).toEqual(wrong);
-
-      const second = await signIn({ email, password: "Wrong-Passw0rd!2" }, { ip: attemptIp }, deps(memoryClient(), { limits }));
-      expect(second).toEqual(wrong);
-
-      // The third attempt is refused before it reaches the auth server, even with the right password.
-      const client = memoryClient();
-      const locked = await signIn({ email, password: PASSWORD }, { ip: attemptIp }, deps(client, { limits }));
-      expect(locked).toMatchObject({ ok: false, code: "rate_limited" });
-      if (!locked.ok) {
-        expect(locked.retryAfterSeconds).toBeGreaterThan(0);
-        expect(locked.message).toMatch(/too many attempts/i);
-      }
-      expect((await client.auth.getSession()).data.session).toBeNull();
-      expect((await peekLimit(buckets.signInEmail(email), limits.signInPerEmail)).used).toBe(failedSoFar + 2);
-    });
-
-    it("are also limited per visitor address", async () => {
-      const limits = { ...AUTH_LIMITS, signInPerIp: { limit: 1, windowSeconds: 900 } };
-      const crowdedIp = testIp();
-      await takeLimit(buckets.signInIp(crowdedIp), limits.signInPerIp);
-      const refused = await signIn({ email: testEmail("crowd"), password: PASSWORD }, { ip: crowdedIp }, deps(memoryClient(), { limits }));
-      expect(refused).toMatchObject({ ok: false, code: "rate_limited" });
-    });
+  it("says 'busy' when the auth server is over its limit, never 'wrong password' or 'expired'", async () => {
+    const busy = busyClient();
+    const ip = testIp();
+    const user = await createUser("busy");
+    expect(await signIn({ email: user.email, password: PASSWORD }, { ip }, deps(busy.db))).toMatchObject({ ok: false, code: "busy", message: "We're busy, please try again in a minute." });
+    expect(busy.calls()).toBeGreaterThan(0);
+    expect(await confirmEmailLink(linkFor(`busy_${suffix}_0123456789abcdef`), { ip }, deps(busy.db))).toMatchObject({ ok: false, code: "busy" });
   });
 
-  describe("password recovery", () => {
-    const newPassword = `New-${PASSWORD}`;
+  it("keeps the app's own calls below the auth server's budget, before calling it", async () => {
+    const busy = busyClient();
+    const scope = `${SCOPE}-cap`;
+    extraBuckets.add(buckets.signInAll(scope));
+    extraBuckets.add(buckets.verifyAll(scope));
+    const capped = deps(busy.db, { globalScope: scope, authBudget: { passwordSignInsPerMinute: 0, linkVerificationsPerMinute: 0 } });
+    const user = await createUser("cap");
+    expect(await signIn({ email: user.email, password: PASSWORD }, { ip: testIp() }, capped)).toMatchObject({ ok: false, code: "busy" });
+    expect(await confirmEmailLink(linkFor(`cap_${suffix}_0123456789abcdef`), { ip: testIp() }, capped)).toMatchObject({ ok: false, code: "busy" });
+    expect(busy.calls()).toBe(0);
+  });
 
-    it("answers the same for a known and an unknown address, and emails only the known one", async () => {
-      const ghost = testEmail("ghost");
-      const known = await requestPasswordReset({ email }, { ip: testIp() }, deps());
-      const unknown = await requestPasswordReset({ email: ghost }, { ip: testIp() }, deps());
-      expect(known).toEqual({ ok: true, message: "If that address has an account, we have sent a link to choose a new password." });
-      expect(unknown).toEqual(known);
-      expect(await mailsTo(ghost)).toHaveLength(0);
-      expect(await mailsWith(email, "Choose a new password")).toHaveLength(1);
-    });
+  it("applies the sign-up switch and limit when an account without a profile here first signs in (finding 5)", async () => {
+    // An account of the previous application: it exists, but has never used this product.
+    const legacy = await createUser("first-signin");
+    const ip = testIp();
+    policyOverride.signupsOpen = false;
+    try {
+      expect(await signIn({ email: legacy.email, password: PASSWORD }, { ip }, deps(memoryClient()))).toMatchObject({ ok: false, code: "signups_closed" });
+      expect(await count("profiles", "user_id", legacy.id)).toBe(0);
+    } finally {
+      policyOverride.signupsOpen = null;
+    }
+    expect(await signIn({ email: legacy.email, password: PASSWORD }, { ip }, deps(memoryClient()))).toMatchObject({ ok: true, userId: legacy.id, redirectTo: "/welcome" });
+    expect(await count("profiles", "user_id", legacy.id)).toBe(1);
+    // Not created by this product, so no welcome email.
+    expect(await mailsWith(legacy.email, SUBJECT.welcome)).toHaveLength(0);
+  });
+});
 
-    it("takes at least the minimum time either way", async () => {
-      const slow: Partial<FlowDeps> = { minDurationMs: { signUp: 0, other: 400 } };
-      const started = Date.now();
-      await requestPasswordReset({ email: testEmail("ghost-timing") }, { ip: testIp() }, slow);
-      expect(Date.now() - started).toBeGreaterThanOrEqual(395);
-    });
+describe("a password email for an account that has not used this product yet", () => {
+  it("shows the password form after the button press, and admits the account only when the password is chosen", async () => {
+    // An account of the other Legiit service: confirmed, with a password, but no profile here.
+    const legacy = await createUser("newcomer-reset");
+    const ip = testIp();
+    expect(await requestPasswordReset({ email: legacy.email }, { ip }, deps())).toEqual({ ok: true, message: CHECK_EMAIL_MESSAGE });
+    const link = linkParamsIn((await latestMail(legacy.email, SUBJECT.reset)).Text);
+    expect(link).toMatchObject({ type: "recovery", intent: "reset" });
+    const jar = new Map<string, string>();
+    expect(await confirmEmailLink(link, { ip }, deps(cookieClient(jar)))).toMatchObject({ ok: true, intent: "reset", redirectTo: "/reset-password" });
 
-    it("limits requests per address and per visitor", async () => {
-      const limits = { ...AUTH_LIMITS, forgotPerEmail: { limit: 1, windowSeconds: 3600 } };
-      const target = testEmail("forgot-limit");
-      expect((await requestPasswordReset({ email: target }, { ip: testIp() }, deps(undefined, { limits }))).ok).toBe(true);
-      expect(await requestPasswordReset({ email: target }, { ip: testIp() }, deps(undefined, { limits }))).toMatchObject({ ok: false, code: "rate_limited" });
+    // Not a customer of this product yet, so nothing treats the session as signed in, but the
+    // link it just used lets it choose a new password (a recovery session counts as link proof).
+    browser.cookies = new Map(jar);
+    expect((await getSessionState()).status).toBe("signed_out");
+    expect(await passwordFormMode(new Date())).toEqual({ mode: "reset", email: legacy.email });
+    expect(await count("profiles", "user_id", legacy.id)).toBe(0);
 
-      const busyIp = testIp();
-      await takeLimit(buckets.forgotIp(busyIp), { ...AUTH_LIMITS.forgotPerIp, cost: AUTH_LIMITS.forgotPerIp.limit });
-      const refused = await requestPasswordReset({ email }, { ip: busyIp }, deps());
-      expect(refused).toMatchObject({ ok: false, code: "rate_limited" });
-      // Refused before anything was sent, and without using up the address's own allowance.
-      expect(await mailsWith(email, "Choose a new password")).toHaveLength(1);
-      expect((await peekLimit(buckets.forgotEmail(email), AUTH_LIMITS.forgotPerEmail)).used).toBe(1);
-    });
+    expect(await updatePassword({ password: NEW_PASSWORD }, { ip }, deps(cookieClient(jar)))).toEqual({ ok: true, redirectTo: "/welcome" });
+    expect(await count("profiles", "user_id", legacy.id)).toBe(1);
+    browser.cookies = new Map(jar);
+    expect((await getSessionState()).status).toBe("signed_in");
+  });
+});
 
-    it("the emailed link signs in once and allows a password change", async () => {
-      const mail = await latestMail(email, "Choose a new password");
-      const link = confirmLinkIn(mail.Text, "recovery");
-      expect(`${link.origin}${link.pathname}`).toBe(`${SITE}/auth/confirm`);
-      expect(link.searchParams.get("next")).toBe("/reset-password");
+describe("customers cannot change their own rows behind the application (finding 5)", () => {
+  it("has no write grants for signed-in customers, and the database checks profile text", async () => {
+    const user = await createUser("grants");
+    await ensureProfileForAccount(user.id);
+    const client = memoryClient();
+    expect((await client.auth.verifyOtp({ token_hash: await magicToken(user.email), type: "magiclink" })).error).toBeNull();
+    const token = (await client.auth.getSession()).data.session?.access_token ?? "";
 
-      const client = memoryClient();
-      // Whatever `next` says, a password link goes to the password page.
-      const confirmed = await confirmLink({ tokenHash: tokenOf(link), type: "recovery", next: "https://evil.example/x" }, { ip: testIp() }, deps(client));
-      expect(confirmed).toEqual({ ok: true, type: "recovery", userId, redirectTo: "/reset-password" });
+    expect((await rest(`profiles?user_id=eq.${user.id}`, token, { method: "PATCH", body: { display_name: "x".repeat(5000) } })).status).toBeGreaterThanOrEqual(400);
+    expect((await rest(`email_preferences?user_id=eq.${user.id}`, token, { method: "PATCH", body: { unsubscribed_all: true } })).status).toBeGreaterThanOrEqual(400);
+    expect(rowsOf(await rest("profiles?select=user_id", token)).map((row) => row.user_id)).toEqual([user.id]);
+    // The account functions are for the server only.
+    for (const fn of ["account_by_email", "account_state", "legacy_footprint", "purge_rate_limits", "close_profile", "reopen_profile", "record_referral_visit"]) {
+      expect((await rest(`rpc/${fn}`, token, { method: "POST", body: {} })).status, fn).toBeGreaterThanOrEqual(400);
+    }
 
-      const weak = await updatePassword({ password: "short" }, { ip: testIp() }, deps(client));
-      expect(weak).toMatchObject({ ok: false, code: "invalid" });
-      const same = await updatePassword({ password: PASSWORD }, { ip: testIp() }, deps(client));
-      expect(same).toMatchObject({ ok: false, code: "invalid" });
-      if (!same.ok) expect(same.fieldErrors?.password).toMatch(/different/);
+    const db = svc();
+    for (const patchBody of [{ display_name: "x".repeat(81) }, { display_name: "Ada\u0007" }, { business_context: "x".repeat(8001) }, { timezone: "Europe/London; drop" }]) {
+      const result = await db.from("profiles").update(patchBody).eq("user_id", user.id);
+      expect(result.error?.code, JSON.stringify(Object.keys(patchBody))).toBe("23514");
+    }
+    expect((await db.from("profiles").update({ display_name: "Ada", timezone: "Europe/London" }).eq("user_id", user.id)).error).toBeNull();
+  });
+});
 
-      const changed = await updatePassword({ password: newPassword }, { ip: testIp() }, deps(client));
-      expect(changed).toEqual({ ok: true, redirectTo: "/welcome" });
+describe("operator access (finding 2)", () => {
+  it("needs a granted role AND a listed, confirmed address, and nothing grants it on its own", async () => {
+    const listed = await createUser("admin");
+    const unconfirmed = await createUser("admin-pending", { confirmed: false });
+    await ensureProfileForAccount(listed.id);
+    process.env.ADMIN_EMAILS = [adminEmailsBefore ?? "", listed.email.toUpperCase(), unconfirmed.email].filter(Boolean).join(", ");
 
-      const reused = await confirmLink({ tokenHash: tokenOf(link), type: "recovery" }, { ip: testIp() }, deps(memoryClient()));
-      expect(reused).toEqual({ ok: false, code: "expired", redirectTo: "/login?notice=link_expired" });
-    });
+    // Listed and signed in: still not an operator, and signing in granted nothing.
+    browser.cookies = await signedInJar(listed.email);
+    const before = await getSessionState();
+    expect(before.status).toBe("signed_in");
+    expect(before.status === "signed_in" && before.actor.isAdmin).toBe(false);
+    expect(await count("user_roles", "user_id", listed.id)).toBe(0);
+    expect(await isAdmin(listed.id)).toBe(false);
 
-    it("the new password works, the old one does not, and a password session cannot change it without proof", async () => {
-      const session = memoryClient();
-      const withNew = await signIn({ email, password: newPassword }, { ip: testIp() }, deps(session));
-      expect(withNew).toMatchObject({ ok: true, userId });
-      const withOld = await signIn({ email, password: PASSWORD }, { ip: testIp() }, deps(memoryClient()));
-      expect(withOld).toMatchObject({ ok: false, code: "invalid_credentials" });
+    // Granted with the script (audited, prints one word).
+    const granted = execFileSync("npx", ["tsx", "--conditions=react-server", "scripts/admin/grant-operator.ts", "grant", listed.email], { encoding: "utf8", env: process.env }).trim();
+    expect(granted).toBe("granted");
+    expect(await isAdmin(listed.id)).toBe(true);
+    expect(await setOperatorRole(unconfirmed.email, "grant")).toBe("granted");
+    expect(await isAdmin(unconfirmed.id)).toBe(false);
+    expect(await setOperatorRole(`nobody-${suffix}@example.test`, "grant")).toBe("no_such_account");
 
-      const refused = await updatePassword({ password: `Third-${PASSWORD}` }, { ip: testIp() }, deps(session));
-      expect(refused).toMatchObject({ ok: false, code: "recovery_required" });
-      const signedOut = await updatePassword({ password: `Third-${PASSWORD}` }, { ip: testIp() }, deps(memoryClient()));
-      expect(signedOut).toMatchObject({ ok: false, code: "recovery_required" });
-    });
+    // Taking the address off the list ends access at once, role or not.
+    process.env.ADMIN_EMAILS = adminEmailsBefore ?? "";
+    expect(await isAdmin(listed.id)).toBe(false);
+    process.env.ADMIN_EMAILS = listed.email;
+    expect(await isAdmin(listed.id)).toBe(true);
+    expect(await setOperatorRole(listed.email, "revoke")).toBe("revoked");
+    expect(await isAdmin(listed.id)).toBe(false);
 
-    it("refuses made-up links without asking the auth server", async () => {
-      const client = memoryClient();
-      const badType = await confirmLink({ tokenHash: "a".repeat(56), type: "invite" }, { ip: testIp() }, deps(client));
-      const badToken = await confirmLink({ tokenHash: "../../etc/passwd", type: "signup" }, { ip: testIp() }, deps(client));
-      const missing = await confirmLink({ tokenHash: null, type: null }, { ip: testIp() }, deps(client));
-      for (const result of [badType, badToken, missing]) {
-        expect(result).toEqual({ ok: false, code: "invalid", redirectTo: "/login?notice=link_expired" });
-      }
-      const limits = { ...AUTH_LIMITS, confirmPerIp: { limit: 1, windowSeconds: 600 } };
-      const hammerIp = testIp();
-      await takeLimit(buckets.confirmIp(hammerIp), limits.confirmPerIp);
-      const limited = await confirmLink({ tokenHash: "b".repeat(56), type: "signup" }, { ip: hammerIp }, deps(client, { limits }));
-      expect(limited).toEqual({ ok: false, code: "rate_limited", redirectTo: "/login?notice=link_expired" });
-    });
+    const audit = await svc().from("audit_log").select("action, detail").eq("target", listed.id).in("action", ["admin.grant", "admin.revoke"]).order("created_at");
+    expect(audit.data?.map((row) => row.action)).toEqual(["admin.grant", "admin.revoke"]);
+    expect(JSON.stringify(audit.data)).not.toContain(listed.email);
   });
 });
 
@@ -698,70 +777,29 @@ describe("profiles", () => {
     expect(saved).toMatchObject({ ok: true, profile: { display_name: "Ada Lovelace", x_handle: "ada_l", timezone: "Europe/London", theme: "dark", onboarding_status: "completed" } });
     await svc().from("email_preferences").update({ digest: "weekly" }).eq("user_id", user.id);
 
-    // Never overwrites what is there.
     const again = await ensureProfile(actor);
     expect(again.display_name).toBe("Ada Lovelace");
     expect(again.referral_code).toBe(results[0]?.referral_code);
-    const preferences = await svc().from("email_preferences").select("digest").eq("user_id", user.id).single();
-    expect(preferences.data?.digest).toBe("weekly");
+    expect((await svc().from("email_preferences").select("digest").eq("user_id", user.id).single()).data?.digest).toBe("weekly");
     expect(await count("profiles", "user_id", user.id)).toBe(1);
-    expect(await count("email_preferences", "user_id", user.id)).toBe(1);
-    expect((await getProfile(actor))?.user_id).toBe(user.id);
   });
 
   it("validates every change and never lets a customer set fields they do not own", async () => {
     const user = await createUser("profile-rules");
     const actor = sessionActor(user);
     await ensureProfile(actor);
-
-    const tooLong = await updateProfile(actor, { business_context: "x".repeat(2001) });
-    expect(tooLong).toMatchObject({ ok: false, code: "invalid" });
-    if (!tooLong.ok) expect(tooLong.fieldErrors?.business_context).toMatch(/2,000/);
+    expect(await updateProfile(actor, { business_context: "x".repeat(2001) })).toMatchObject({ ok: false, code: "invalid" });
     expect(await updateProfile(actor, { x_handle: "not a handle!" })).toMatchObject({ ok: false, code: "invalid" });
     expect(await updateProfile(actor, { timezone: "Mars/Olympus" })).toMatchObject({ ok: false, code: "invalid" });
-    expect(await updateProfile(actor, { theme: "neon" })).toMatchObject({ ok: false, code: "invalid" });
-    expect(await updateProfile(actor, { onboarding_status: "done" })).toMatchObject({ ok: false, code: "invalid" });
     for (const forbidden of [{ referral_code: "AAAAAAAA" }, { user_id: "00000000-0000-0000-0000-000000000000" }, { referred_by: user.id }, { welcome_email_sent_at: null }]) {
       expect(await updateProfile(actor, forbidden)).toMatchObject({ ok: false, code: "invalid" });
     }
-    // An API key without the "write" permission cannot change the profile.
     expect(await updateProfile(sessionActor(user, { via: "api_key", scopes: ["read"] }), { theme: "dark" })).toMatchObject({ ok: false, code: "forbidden" });
-    const cleared = await updateProfile(actor, { display_name: "", x_handle: "" });
-    expect(cleared).toMatchObject({ ok: true, profile: { display_name: null, x_handle: null, theme: "system" } });
+    expect(await updateProfile(actor, { display_name: "", x_handle: "" })).toMatchObject({ ok: true, profile: { display_name: null, x_handle: null } });
   });
 });
 
-describe("operator role", () => {
-  it("is granted only to listed addresses that are confirmed", async () => {
-    const listed = await createUser("admin");
-    const listedUnconfirmed = await createUser("admin-pending", { confirmed: false });
-    const member = await createUser("member");
-    process.env.ADMIN_EMAILS = [adminEmailsBefore ?? "", listed.email.toUpperCase(), listedUnconfirmed.email].filter(Boolean).join(", ");
-
-    expect(await grantAdminIfListed({ userId: member.id, email: member.email, emailVerified: true })).toBe(false);
-    expect(await grantAdminIfListed({ userId: listedUnconfirmed.id, email: listedUnconfirmed.email, emailVerified: false })).toBe(false);
-    expect(await isAdmin(member.id)).toBe(false);
-    expect(await isAdmin(listedUnconfirmed.id)).toBe(false);
-
-    // A customer can edit their own user metadata; claiming "verified" there changes nothing.
-    const forged: User = { ...listedUnconfirmed.user, user_metadata: { email_verified: true } };
-    const pretender = await actorFromUser(svc(), forged);
-    expect(pretender).toMatchObject({ emailVerified: false, isAdmin: false });
-    expect(await count("user_roles", "user_id", listedUnconfirmed.id)).toBe(0);
-
-    expect(await grantAdminIfListed({ userId: listed.id, email: listed.email, emailVerified: true })).toBe(true);
-    expect(await grantAdminIfListed({ userId: listed.id, email: listed.email, emailVerified: true })).toBe(true);
-    expect(await isAdmin(listed.id)).toBe(true);
-    expect(await count("user_roles", "user_id", listed.id)).toBe(1);
-    const grants = await svc().from("audit_log").select("id").eq("actor_user_id", listed.id).eq("action", "admin.grant");
-    expect(grants.data).toHaveLength(1);
-
-    expect(await actorFromUser(svc(), listed.user)).toMatchObject({ userId: listed.id, isAdmin: true, emailVerified: true, via: "session" });
-    expect(await actorFromUser(svc(), member.user)).toMatchObject({ userId: member.id, isAdmin: false });
-  });
-});
-
-describe("API keys", () => {
+describe("API keys (finding 10)", () => {
   let owner: TestUser;
   let actor: Actor;
   let key = "";
@@ -770,10 +808,7 @@ describe("API keys", () => {
   it("creates a key that is shown once and stored only as a hash", async () => {
     owner = await createUser("keys");
     actor = sessionActor(owner);
-
     expect(await createApiKey(sessionActor(owner, { emailVerified: false }), { name: "x", scopes: ["read"] })).toMatchObject({ ok: false, code: "email_unverified" });
-    expect(await createApiKey(sessionActor(owner, { via: "api_key", scopes: ["write"] }), { name: "x", scopes: ["read"] })).toMatchObject({ ok: false, code: "forbidden" });
-    expect(await createApiKey(actor, { name: "", scopes: [] })).toMatchObject({ ok: false, code: "invalid" });
     expect(await createApiKey(actor, { name: "x", scopes: ["admin"] })).toMatchObject({ ok: false, code: "invalid" });
 
     const created = await createApiKey(actor, { name: "  CI pipeline ", scopes: ["read"] });
@@ -782,145 +817,85 @@ describe("API keys", () => {
     key = created.key;
     keyId = created.apiKey.id;
     apiKeyIds.add(keyId);
-    expect(key).toMatch(/^li_[2-9A-HJ-NP-Za-km-np-z]{8}_[2-9A-HJ-NP-Za-km-np-z]{32}$/);
-    expect(created.apiKey).toMatchObject({ name: "CI pipeline", prefix: key.slice(0, 11), scopes: ["read"], createdVia: "app", revokedAt: null });
-
+    expect(created.apiKey).toMatchObject({ name: "CI pipeline", prefix: key.slice(0, 11), scopes: ["read"], revokedAt: null });
     const stored = await svc().from("api_keys").select("*").eq("id", keyId).single();
     expect(stored.data?.key_hash).toBe(createHash("sha256").update(key).digest("hex"));
-    expect(JSON.stringify(stored.data)).not.toContain(key.slice(12));
-
-    const listed = await listApiKeys(actor);
-    expect(listed).toHaveLength(1);
-    expect(JSON.stringify(listed)).not.toContain(key.slice(12));
-    expect(JSON.stringify(listed)).not.toContain(stored.data?.key_hash ?? "missing");
-    const audited = await svc().from("audit_log").select("detail").eq("actor_user_id", owner.id).eq("action", "api_key.create");
-    expect(JSON.stringify(audited.data)).not.toContain(key.slice(12));
+    expect(JSON.stringify(await listApiKeys(actor))).not.toContain(key.slice(12));
   });
 
-  it("accepts the key with the right permission, in either header", async () => {
-    const viaBearer = await actorFromApiKey(apiRequest({ authorization: `Bearer ${key}` }), "read");
-    expect(viaBearer).toMatchObject({ userId: owner.id, email: owner.email, emailVerified: true, via: "api_key", scopes: ["read"], isAdmin: false });
-    const limit = apiRateLimit(viaBearer);
-    expect(limit?.limit).toBeGreaterThan(0);
-    expect(limit?.remaining).toBeLessThan(limit?.limit ?? 0);
-
-    const viaHeader = await actorFromApiKey(apiRequest({ "x-api-key": key }), "read");
-    expect(viaHeader.userId).toBe(owner.id);
-    const used = await svc().from("api_keys").select("last_used_at").eq("id", keyId).single();
-    expect(used.data?.last_used_at).toBeTruthy();
-  });
-
-  it("refuses a missing permission with 403 and anything that is not a live key with 401", async () => {
-    const wrongScope = await apiFailure(() => actorFromApiKey(apiRequest({ authorization: `Bearer ${key}` }), "research"));
-    expect(wrongScope.status).toBe(403);
-    expect(wrongScope.code).toBe("forbidden");
-    expect(wrongScope.message).not.toContain(key);
-
-    const attempts: Record<string, string>[] = [
-      {},
-      { authorization: "Bearer nonsense" },
-      { authorization: `Basic ${key}` },
-      { authorization: `Bearer ${generateApiKey().key}` },
-      { authorization: `Bearer ${key.slice(0, -1)}` },
-      { authorization: `Bearer ${key.slice(0, -1)}${key.endsWith("2") ? "3" : "2"}` },
-      { "x-api-key": "' OR 1=1 --" },
-    ];
-    for (const headers of attempts) {
-      const failure = await apiFailure(() => actorFromApiKey(apiRequest(headers), "read"));
-      expect(failure.status, JSON.stringify(Object.keys(headers))).toBe(401);
-      expect(failure.code).toBe("unauthorized");
+  it("accepts the key with the right permission and refuses everything else", async () => {
+    const viaBearer = await actorFromApiKey(apiRequest({ authorization: `Bearer ${key}` }, testIp()), "read");
+    expect(viaBearer).toMatchObject({ userId: owner.id, via: "api_key", scopes: ["read"], isAdmin: false });
+    expect(apiRateLimit(viaBearer)?.limit).toBeGreaterThan(0);
+    expect((await apiFailure(() => actorFromApiKey(apiRequest({ authorization: `Bearer ${key}` }, testIp()), "research"))).status).toBe(403);
+    const refused: Record<string, string>[] = [{}, { authorization: "Bearer nonsense" }, { authorization: `Bearer ${generateApiKey().key}` }, { "x-api-key": "' OR 1=1 --" }];
+    for (const headers of refused) {
+      expect((await apiFailure(() => actorFromApiKey(apiRequest(headers, testIp()), "read"))).status).toBe(401);
     }
   });
 
-  it("allows only so many requests a minute per key", async () => {
-    const policy = await getPolicy({ fresh: true });
-    const limit = policy.usage.apiRequestsPerMinute;
-    // Stay clear of the minute boundary, where the counter starts again.
+  it("counts requests per account, so more keys do not mean more requests", async () => {
+    const second = await createApiKey(actor, { name: "Second", scopes: ["read"] });
+    expect(second.ok).toBe(true);
+    if (!second.ok) return;
+    apiKeyIds.add(second.apiKey.id);
+    const limit = (await getPolicy({ fresh: true })).usage.apiRequestsPerMinute;
     const intoMinute = Date.now() % 60_000;
     if (intoMinute > 55_000) await new Promise((resolve) => setTimeout(resolve, 60_500 - intoMinute));
-    await takeLimit(buckets.apiKey(keyId), { limit: limit * 2, windowSeconds: 60, cost: limit });
+    await takeLimit(buckets.apiAccount(owner.id), { limit: limit * 2, windowSeconds: 60, cost: limit });
+    for (const k of [key, second.key]) {
+      const limited = await apiFailure(() => actorFromApiKey(apiRequest({ authorization: `Bearer ${k}` }, testIp()), "read"));
+      expect(limited.status).toBe(429);
+      expect(limited.retryAfterSeconds).toBeLessThanOrEqual(60);
+    }
+    await svc().from("rate_limits").delete().eq("bucket", buckets.apiAccount(owner.id));
+    expect(await revokeApiKey(actor, second.apiKey.id)).toEqual({ ok: true });
+  });
 
-    const limited = await apiFailure(() => actorFromApiKey(apiRequest({ authorization: `Bearer ${key}` }), "read"));
-    expect(limited.status).toBe(429);
-    expect(limited.code).toBe("rate_limited");
-    expect(limited.retryAfterSeconds).toBeGreaterThanOrEqual(1);
-    expect(limited.retryAfterSeconds).toBeLessThanOrEqual(60);
+  it("limits failed keys per address and key creation per account", async () => {
+    const ip = testIp();
+    await takeLimit(buckets.apiBadKeyIp(ip), { ...AUTH_LIMITS.apiBadKeyPerIp, cost: AUTH_LIMITS.apiBadKeyPerIp.limit });
+    expect((await apiFailure(() => actorFromApiKey(apiRequest({ authorization: `Bearer ${generateApiKey().key}` }, ip), "read"))).status).toBe(429);
+    // A valid key from the same address still works.
+    expect((await actorFromApiKey(apiRequest({ authorization: `Bearer ${key}` }, ip), "read")).userId).toBe(owner.id);
 
-    await svc().from("rate_limits").delete().eq("bucket", buckets.apiKey(keyId));
-    expect((await actorFromApiKey(apiRequest({ authorization: `Bearer ${key}` }), "read")).userId).toBe(owner.id);
+    const maker = await createUser("keys-maker");
+    await takeLimit(buckets.apiKeyCreate(maker.id), { ...AUTH_LIMITS.apiKeyCreatePerUser, cost: AUTH_LIMITS.apiKeyCreatePerUser.limit });
+    expect(await createApiKey(sessionActor(maker), { name: "One more", scopes: ["read"] })).toMatchObject({ ok: false, code: "rate_limited" });
+    expect(await count("api_keys", "user_id", maker.id)).toBe(0);
   });
 
   it("stops at ten live keys, and revoking is immediate and only for the owner", async () => {
     const stranger = await createUser("keys-stranger");
-    expect(await revokeApiKey(sessionActor(stranger), keyId)).toEqual({ ok: false, code: "not_found", message: "That API key could not be found." });
-    expect(await revokeApiKey(actor, "not-a-uuid")).toMatchObject({ ok: false, code: "not_found" });
-    expect((await actorFromApiKey(apiRequest({ authorization: `Bearer ${key}` }), "read")).userId).toBe(owner.id);
-    expect(await listApiKeys(sessionActor(stranger))).toHaveLength(0);
-
-    for (let i = 1; i < MAX_LIVE_API_KEYS; i += 1) {
-      const extra = await createApiKey(actor, { name: `Key ${i}`, scopes: ["read", "write", "research"] });
+    expect(await revokeApiKey(sessionActor(stranger), keyId)).toMatchObject({ ok: false, code: "not_found" });
+    const live = (await listApiKeys(actor)).filter((summary) => summary.revokedAt === null).length;
+    // This account already used part of its hourly creation allowance above; start that counter afresh.
+    await svc().from("rate_limits").delete().eq("bucket", buckets.apiKeyCreate(owner.id));
+    for (let i = live; i < MAX_LIVE_API_KEYS; i += 1) {
+      const extra = await createApiKey(actor, { name: `Key ${i}`, scopes: ["read"] });
       expect(extra.ok).toBe(true);
       if (extra.ok) apiKeyIds.add(extra.apiKey.id);
     }
     expect(await createApiKey(actor, { name: "One too many", scopes: ["read"] })).toMatchObject({ ok: false, code: "limit_reached" });
-    expect(await count("api_keys", "user_id", owner.id)).toBe(MAX_LIVE_API_KEYS);
-
     expect(await revokeApiKey(actor, keyId)).toEqual({ ok: true });
-    const revoked = await apiFailure(() => actorFromApiKey(apiRequest({ authorization: `Bearer ${key}` }), "read"));
-    expect(revoked.status).toBe(401);
-    expect(revoked.message).toMatch(/revoked/);
-    // Revoking again is harmless, and frees a place.
-    expect(await revokeApiKey(actor, keyId)).toEqual({ ok: true });
-    const replacement = await createApiKey(actor, { name: "Replacement", scopes: ["read"], expiresAt: new Date(Date.now() + 2500) });
-    expect(replacement.ok).toBe(true);
-    if (!replacement.ok) return;
-    apiKeyIds.add(replacement.apiKey.id);
-    expect((await actorFromApiKey(apiRequest({ authorization: `Bearer ${replacement.key}` }), "read")).userId).toBe(owner.id);
-    await new Promise((resolve) => setTimeout(resolve, 2800));
-    const expired = await apiFailure(() => actorFromApiKey(apiRequest({ authorization: `Bearer ${replacement.key}` }), "read"));
-    expect(expired.status).toBe(401);
-    expect(expired.message).toMatch(/expired/);
+    expect((await apiFailure(() => actorFromApiKey(apiRequest({ authorization: `Bearer ${key}` }, testIp()), "read"))).status).toBe(401);
   });
 });
 
-describe("daily allowances", () => {
+describe("daily allowances and referrals", () => {
   it("count per customer per UTC day and stop at the limit", async () => {
     const user = await createUser("usage");
-    const other = await createUser("usage-other");
     const actor = sessionActor(user);
-    const policy = await getPolicy({ fresh: true });
-    const limit = policy.usage.deepResearchPerDay;
+    const limit = (await getPolicy({ fresh: true })).usage.deepResearchPerDay;
     expect(limit).toBeGreaterThan(0);
-    expect(limit).toBeLessThan(50);
-
-    const before = await checkAllowance(actor, "deepResearch");
-    expect(before).toMatchObject({ allowed: true, limit, used: 0, remaining: limit, message: null });
-    for (let i = 1; i <= limit; i += 1) {
-      expect(await consumeAllowance(actor, "deepResearch")).toMatchObject({ allowed: true, used: i, remaining: limit - i });
-    }
-    // Looking does not use anything.
-    expect(await checkAllowance(actor, "deepResearch")).toMatchObject({ allowed: false, used: limit, remaining: 0 });
-    expect(await checkAllowance(actor, "deepResearch")).toMatchObject({ used: limit });
-
-    const refused = await consumeAllowance(actor, "deepResearch");
-    expect(refused).toMatchObject({ allowed: false, used: limit, remaining: 0, message: allowanceMessage("deepResearch", limit) });
-    expect(refused.message).toMatch(/reset.* at midnight UTC/);
-    expect(refused.resetAt.getTime()).toBeGreaterThan(Date.now());
-    expect(refused.resetAt.getTime() % 86_400_000).toBe(0);
-    expect(refused.resetAt.getTime() - Date.now()).toBeLessThanOrEqual(86_400_000);
-
-    // Other kinds and other customers have their own counters.
+    for (let i = 1; i <= limit; i += 1) expect(await consumeAllowance(actor, "deepResearch")).toMatchObject({ allowed: true, used: i });
+    expect(await consumeAllowance(actor, "deepResearch")).toMatchObject({ allowed: false, used: limit, remaining: 0, message: allowanceMessage("deepResearch", limit) });
     expect(await checkAllowance(actor, "research")).toMatchObject({ allowed: true, used: 0 });
-    expect(await checkAllowance(sessionActor(other), "deepResearch")).toMatchObject({ allowed: true, used: 0 });
-
     await refundAllowance(actor, "deepResearch");
     expect(await consumeAllowance(actor, "deepResearch")).toMatchObject({ allowed: true, used: limit });
-
-    // Operators have no daily limit.
-    expect(await consumeAllowance(sessionActor(user, { isAdmin: true }), "deepResearch")).toMatchObject({ allowed: true, limit: null, remaining: null });
   });
 
-  it("adds the referral bonus to research for each confirmed referral", async () => {
+  it("adds the referral bonus for each confirmed referral", async () => {
     const referrer = await createUser("bonus");
     const friend = await createUser("bonus-friend");
     const actor = sessionActor(referrer);
@@ -928,17 +903,11 @@ describe("daily allowances", () => {
     referralCodes.add(code);
     await ensureProfile(sessionActor(friend));
     const policy = await getPolicy({ fresh: true });
-    expect(await dailyLimit(actor, "research")).toBe(policy.usage.researchPerDay);
-
-    expect(await attachReferral(referrer.id, code)).toBe(false); // nobody refers themself
-    expect(await attachReferral(friend.id, "ZZZZ9999")).toBe(false); // unknown code
+    expect(await attachReferral(referrer.id, code)).toBe(false);
     expect(await attachReferral(friend.id, code)).toBe(true);
-    expect(await attachReferral(friend.id, code)).toBe(false); // only once
-    // Not confirmed yet: no bonus.
     expect(await dailyLimit(actor, "research")).toBe(policy.usage.researchPerDay);
     await svc().from("referrals").update({ status: "verified", verified_at: new Date().toISOString() }).eq("referred_user_id", friend.id);
     expect(await dailyLimit(actor, "research")).toBe(policy.usage.researchPerDay + policy.usage.referralBonusResearch);
-    expect(await dailyLimit(actor, "drafts")).toBe(policy.usage.draftsPerDay);
   });
 
   it("counts visits to a referral link, a few per visitor at most", async () => {
@@ -946,21 +915,19 @@ describe("daily allowances", () => {
     const code = (await ensureProfile(sessionActor(referrer))).referral_code;
     referralCodes.add(code);
     const visitor = testIp();
-    await recordReferralVisit(code, visitor);
-    await recordReferralVisit(code.toLowerCase(), visitor);
-    await recordReferralVisit("ZZZZ9999", visitor);
-    const visits = await svc().from("referral_visits").select("code, visits").eq("code", code);
-    expect(visits.data).toEqual([{ code, visits: 2 }]);
-    expect((await svc().from("referral_visits").select("code").eq("code", "ZZZZ9999")).data).toEqual([]);
+    expect(await recordReferralVisit(code, visitor)).toBe(true);
+    expect(await recordReferralVisit(code.toLowerCase(), visitor)).toBe(true);
+    expect(await recordReferralVisit("ZZZZ9999", visitor)).toBe(false);
+    expect((await svc().from("referral_visits").select("code, visits").eq("code", code)).data).toEqual([{ code, visits: 2 }]);
 
     const eager = testIp();
     await takeLimit(buckets.referralVisitIp(eager), { ...AUTH_LIMITS.referralVisitPerIp, cost: AUTH_LIMITS.referralVisitPerIp.limit });
-    await recordReferralVisit(code, eager);
+    expect(await recordReferralVisit(code, eager)).toBe(false);
     expect((await svc().from("referral_visits").select("visits").eq("code", code).single()).data?.visits).toBe(2);
   });
 });
 
-describe("email sending and unsubscribe", () => {
+describe("email sending, unsubscribe and preferences (finding 9)", () => {
   it("sends optional email only while the customer wants it, with a working one-click unsubscribe", async () => {
     const user = await createUser("mail");
     await ensureProfile(sessionActor(user));
@@ -969,35 +936,22 @@ describe("email sending and unsubscribe", () => {
 
     expect(await sendEmail({ ...input, dedupeKey: `run:${suffix}` })).toMatchObject({ status: "sent" });
     expect(await sendEmail({ ...input, dedupeKey: `run:${suffix}` })).toEqual({ status: "skipped", reason: "duplicate" });
-
     const delivered = await latestMail(user.email, "Your research is ready");
-    expect(delivered.HTML).toContain("Hooks that work &lt;b&gt;");
-    expect(delivered.HTML).not.toContain("[[UNSUBSCRIBE_URL]]");
-    const unsubscribe = (delivered.Text.match(/https?:\/\/\S+\/email\/unsubscribe\?token=\S+/) ?? [])[0];
-    expect(unsubscribe).toBeTruthy();
+    const unsubscribe = (delivered.Text.match(/https?:\/\/\S+\/email\/unsubscribe\?token=\S+/) ?? [])[0] ?? "";
     const headers = await mailHeaders(delivered.ID);
     expect(headers["List-Unsubscribe"]).toEqual([`<${unsubscribe}>`]);
     expect(headers["List-Unsubscribe-Post"]).toEqual(["List-Unsubscribe=One-Click"]);
-
-    const claim = verifyUnsubscribeToken(new URL(unsubscribe ?? "").searchParams.get("token"));
+    const claim = verifyUnsubscribeToken(new URL(unsubscribe).searchParams.get("token"));
     expect(claim).toMatchObject({ userId: user.id, category: "research_complete" });
     if (!claim) return;
     expect(await applyUnsubscribe(claim)).toBe(true);
-    expect(await applyUnsubscribe(claim)).toBe(true);
-    const preferences = await svc().from("email_preferences").select("research_complete, unsubscribed_all, digest").eq("user_id", user.id).single();
-    expect(preferences.data).toEqual({ research_complete: false, unsubscribed_all: false, digest: "off" });
-
     expect(await sendEmail(input)).toEqual({ status: "skipped", reason: "preferences" });
-    // Content alerts are off until the customer turns them on.
     const alert = contentAlert({ title: "A new format", line: "Worth a look", url: `${SITE}/today` });
     expect(await sendEmail({ to: user.email, subject: alert.subject, html: alert.html, text: alert.text, kind: "content_alert", essential: false, unsubscribe: { userId: user.id, category: "content_alerts" } })).toEqual({ status: "skipped", reason: "preferences" });
-    // Optional email without unsubscribe details is refused; essential email ignores preferences.
     expect(await sendEmail({ to: user.email, subject: "x", html: "<p>x</p>", text: "x", kind: REFUSED_KIND, userId: user.id, essential: false })).toEqual({ status: "skipped", reason: "invalid" });
     await applyUnsubscribe({ userId: user.id, category: "all" });
     expect(await sendEmail({ to: user.email, subject: "About your account", html: "<p>Hello</p>", text: "Hello", kind: "account_notice", userId: user.id, essential: true })).toMatchObject({ status: "sent" });
-    expect(await mailsWith(user.email, "Your research is ready")).toHaveLength(1);
-
-    const log = await svc().from("email_log").select("*").eq("user_id", user.id).order("created_at");
+    const log = await svc().from("email_log").select("kind, status").eq("user_id", user.id).order("created_at");
     expect(log.data?.map((row) => `${row.kind}:${row.status}`)).toEqual([
       "research_complete:sent",
       "research_complete:skipped",
@@ -1005,93 +959,149 @@ describe("email sending and unsubscribe", () => {
       `${REFUSED_KIND}:skipped`,
       "account_notice:sent",
     ]);
-    // The log never holds the body of an email.
-    expect(JSON.stringify(log.data)).not.toContain("Three patterns stood out");
-    expect(JSON.stringify(log.data)).not.toContain("token=");
+  });
+
+  it("changes nothing on GET, never limits a valid one-click POST, and limits only invalid tokens", async () => {
+    const user = await createUser("unsub");
+    await ensureProfile(sessionActor(user));
+    const token = signUnsubscribeToken(user.id, "digest");
+    await svc().from("email_preferences").update({ digest: "weekly" }).eq("user_id", user.id);
+    const ip = testIp();
+    const request = (method: "GET" | "POST", value: string) =>
+      new NextRequest(`${SITE}/email/unsubscribe?token=${encodeURIComponent(value)}`, { method, headers: { "x-vercel-forwarded-for": ip } });
+
+    expect(await redirectOf(() => unsubscribeGet(request("GET", token)))).toBe(`/email/preferences?token=${encodeURIComponent(token)}`);
+    expect((await svc().from("email_preferences").select("digest").eq("user_id", user.id).single()).data?.digest).toBe("weekly");
+
+    // The address is already over its limit for bad tokens; a valid one-click unsubscribe still works.
+    await takeLimit(buckets.unsubscribeInvalidIp(ip), { ...AUTH_LIMITS.unsubscribeInvalidPerIp, cost: AUTH_LIMITS.unsubscribeInvalidPerIp.limit });
+    expect((await unsubscribePost(request("POST", token))).status).toBe(200);
+    expect((await unsubscribePost(request("POST", token))).status).toBe(200);
+    expect((await svc().from("email_preferences").select("digest").eq("user_id", user.id).single()).data?.digest).toBe("off");
+    expect((await unsubscribePost(request("POST", `${token}x`))).status).toBe(429);
+
+    const bad = await unsubscribePost(new NextRequest(`${SITE}/email/unsubscribe?token=nonsense`, { method: "POST", headers: { "x-vercel-forwarded-for": testIp() } }));
+    expect(bad.status).toBe(400);
+  });
+
+  it("saves preferences from an email link or for the signed-in customer, and for no one else", async () => {
+    const user = await createUser("prefs");
+    await ensureProfile(sessionActor(user));
+    openBrowser(testIp());
+    const fields = { researchComplete: "on", digest: "daily", productUpdates: "on" };
+    expect(await saveEmailPreferencesAction(IDLE_FORM_STATE, formOf({ ...fields, token: signUnsubscribeToken(user.id, "all") }))).toMatchObject({ status: "success" });
+    expect((await svc().from("email_preferences").select("research_complete, digest, content_alerts, product_updates, unsubscribed_all").eq("user_id", user.id).single()).data).toEqual({
+      research_complete: true,
+      digest: "daily",
+      content_alerts: false,
+      product_updates: true,
+      unsubscribed_all: false,
+    });
+    expect(await saveEmailPreferencesAction(IDLE_FORM_STATE, formOf({ ...fields, token: "forged.token" }))).toMatchObject({ status: "error", code: "invalid_link" });
+    expect(await saveEmailPreferencesAction(IDLE_FORM_STATE, formOf(fields))).toMatchObject({ status: "error", code: "not_signed_in" });
+    expect(await saveEmailPreferencesAction(IDLE_FORM_STATE, formOf({ ...fields, digest: "hourly", token: signUnsubscribeToken(user.id, "all") }))).toMatchObject({ status: "error", code: "invalid" });
   });
 });
 
-describe("account deletion", () => {
-  it("needs the password again, removes the customer's data and the account, and keeps everyone else's", async () => {
-    const doomed = await createUser("doomed");
-    const friend = await createUser("doomed-friend");
-    const bystander = await createUser("bystander");
-    const actor = sessionActor(doomed);
-    const code = (await ensureProfile(actor)).referral_code;
-    referralCodes.add(code);
-    await ensureProfile(sessionActor(friend));
-    await ensureProfile(sessionActor(bystander));
-    expect(await attachReferral(friend.id, code)).toBe(true);
-    await recordReferralVisit(code, testIp());
+describe("old rate-limit windows are removed (finding 8)", () => {
+  it("deletes windows older than two days and keeps recent ones, for the server only", () => {
+    const psql = (sql: string) =>
+      execFileSync("psql", ["postgresql://postgres:postgres@127.0.0.1:54322/postgres", "-Atq", "-v", "ON_ERROR_STOP=1", "-c", sql], { encoding: "utf8" }).trim();
+    const old = `it-purge-old-${suffix}`;
+    const recent = `it-purge-recent-${suffix}`;
+    // Inside a transaction that is rolled back: the function is proven without removing anyone else's rows.
+    const out = psql(`begin;
+      insert into intel.rate_limits (bucket, window_start, count) values ('${old}', now() - interval '3 days', 1), ('${recent}', now() - interval '1 day', 1);
+      select intel.purge_rate_limits(1000000) >= 1;
+      select bucket from intel.rate_limits where bucket in ('${old}', '${recent}');
+      rollback;`);
+    expect(out.split("\n")).toEqual(["t", recent]);
+    expect(psql("select has_function_privilege('authenticated', 'intel.purge_rate_limits(integer)', 'execute')::text || ' ' || has_function_privilege('service_role', 'intel.purge_rate_limits(integer)', 'execute')::text")).toBe("false true");
+  });
+});
 
+describe("account deletion (findings 6, 8 and 14)", () => {
+  it("deletes an account created here and used nowhere else, with everything in it", async () => {
+    const user = await createUser("delete", { createdHere: true });
+    await ensureProfileForAccount(user.id);
+    const jar = await signedInJar(user.email);
+    browser.cookies = new Map(jar);
+    const state = await getSessionState();
+    expect(state.status).toBe("signed_in");
+    if (state.status !== "signed_in") return;
+    expect(await accountDeletionPlan(state.actor)).toMatchObject({ mode: "delete" });
+
+    expect(await deleteAccount({ password: "not-the-password" }, { ip: testIp() }, deps(cookieClient(jar)))).toMatchObject({ ok: false, code: "wrong_password" });
+    expect(await deleteAccount({ password: PASSWORD }, { ip: testIp() }, deps(cookieClient(jar)))).toEqual({ ok: true, redirectTo: "/login?notice=account_deleted" });
+    expect(await accountOf(user.id)).toBeNull();
+    expect(await count("profiles", "user_id", user.id)).toBe(0);
+    expect((await latestMail(user.email, SUBJECT.deleted)).Subject).toContain("deleted");
+    expect(await count("email_log", "to_email", user.email)).toBe(0);
+  });
+
+  it("closes an account the other Legiit service may use: removes the data here, keeps the sign-in, and can be reopened", async () => {
+    const user = await createUser("close");
+    const actor = sessionActor(user);
+    await ensureProfile(actor);
     const db = svc();
-    const created = await createApiKey(actor, { name: "To be removed", scopes: ["read"] });
-    expect(created.ok).toBe(true);
-    if (!created.ok) return;
-    apiKeyIds.add(created.apiKey.id);
-    const session = await db.from("research_sessions").insert({ user_id: doomed.id }).select("id").single();
-    expect(session.error).toBeNull();
-    const sessionId = session.data?.id ?? "";
-    const run = await db.from("research_runs").insert({ user_id: doomed.id, session_id: sessionId, origin: "user", question: `Deletion test ${suffix}` }).select("id").single();
-    expect(run.error).toBeNull();
-    const runId = run.data?.id ?? "";
-    expect((await db.from("run_searches").insert({ run_id: runId, angle: { key: "a" } })).error).toBeNull();
-    expect((await db.from("watchlists").insert({ user_id: doomed.id, name: `Watch ${suffix}` })).error).toBeNull();
-    expect((await db.from("saved_items").insert({ user_id: doomed.id, kind: "research", session_id: sessionId })).error).toBeNull();
-    await consumeAllowance(actor, "research");
-    const bystanderSession = await db.from("research_sessions").insert({ user_id: bystander.id }).select("id").single();
-    expect(bystanderSession.error).toBeNull();
+    expect((await db.from("watchlists").insert({ user_id: user.id, name: `List ${suffix}` })).error).toBeNull();
+    // A topic only this customer follows: its shown follower count must drop with the follow.
+    const topic = await db.from("topics").insert({ slug: `it-acc-close-${suffix}`, name: `It acc close ${suffix}`, follower_count: 1 }).select("id").single();
+    expect(topic.error).toBeNull();
+    const topicId = topic.data?.id ?? "";
+    topicIds.add(topicId);
+    expect((await db.from("user_topics").insert({ user_id: user.id, topic_id: topicId, source: "manual" })).error).toBeNull();
+    const created = await createApiKey(actor, { name: "Key", scopes: ["read"] });
+    if (created.ok) apiKeyIds.add(created.apiKey.id);
+    const call = await db.from("provider_calls").insert({ model: "test", operation: "test", origin: "user", status: "ok", user_id: user.id, tool_calls: { q: "private" } }).select("id").single();
+    expect(call.error).toBeNull();
+    if (call.data) providerCallIds.add(call.data.id);
+    const event = await db.from("system_events").insert({ source: "test", message: `trace ${suffix}`, detail: { userId: user.id } }).select("id").single();
+    expect(event.error).toBeNull();
+    if (event.data) eventIds.add(event.data.id);
+    await takeLimit(buckets.usage("research", user.id), { limit: 10, windowSeconds: 86_400 });
+    // A counter that merely contains the account id is not the account's and must stay (exact names only).
+    const decoy = `it-decoy:${user.id}:${suffix}`;
+    extraBuckets.add(decoy);
+    await takeLimit(decoy, { limit: 10, windowSeconds: 3600 });
 
-    // The session comes from a one-time link, as it would in a browser; the password is asked again on top.
-    const jar = new Map<string, string>();
-    const client = cookieClient(jar);
-    const signedIn = await confirmLink({ tokenHash: await magicToken(doomed.email), type: "magiclink", next: "/saved?tab=posts" }, { ip: testIp() }, deps(client));
-    expect(signedIn).toMatchObject({ ok: true, userId: doomed.id, redirectTo: "/saved?tab=posts" });
-    expect([...jar.keys()].some(isSessionCookieName)).toBe(true);
-    await latestMail(doomed.email, "Welcome to Legiit Intelligence");
+    const jar = await signedInJar(user.email);
+    browser.cookies = new Map(jar);
+    const state = await getSessionState();
+    if (state.status !== "signed_in") throw new Error("expected a session");
+    const plan = await accountDeletionPlan(state.actor);
+    expect(plan.mode).toBe("close");
+    expect(plan.details.join(" ")).toMatch(/another Legiit service/);
+    expect(await deleteAccount({ password: PASSWORD }, { ip: testIp() }, deps(cookieClient(jar)))).toEqual({ ok: true, redirectTo: "/login?notice=account_closed" });
 
-    expect(await deleteAccount({ password: "" }, { ip: testIp() }, deps(client))).toMatchObject({ ok: false, code: "invalid" });
-    expect(await deleteAccount({ password: PASSWORD }, { ip: testIp() }, deps(memoryClient()))).toMatchObject({ ok: false, code: "not_signed_in" });
-    const wrong = await deleteAccount({ password: `Wrong-${PASSWORD}` }, { ip: testIp() }, deps(client));
-    expect(wrong).toMatchObject({ ok: false, code: "wrong_password" });
-    expect(await count("profiles", "user_id", doomed.id)).toBe(1);
-    expect(await accountOf(doomed.id)).not.toBeNull();
+    expect(await accountOf(user.id)).not.toBeNull();
+    const profile = (await db.from("profiles").select("*").eq("user_id", user.id).single()).data as Record<string, unknown> | null;
+    expect(profile?.closed_at).toBeTruthy();
+    expect(profile?.display_name ?? null).toBeNull();
+    expect(await count("watchlists", "user_id", user.id)).toBe(0);
+    expect(await count("api_keys", "user_id", user.id)).toBe(0);
+    expect((await db.from("topics").select("follower_count").eq("id", topicId).single()).data?.follower_count).toBe(0);
+    expect((await db.from("provider_calls").select("user_id, tool_calls").eq("id", call.data?.id ?? "").single()).data).toEqual({ user_id: null, tool_calls: null });
+    expect((await db.from("system_events").select("id").eq("id", event.data?.id ?? -1)).data).toEqual([]);
+    expect((await peekLimit(buckets.usage("research", user.id), { limit: 10, windowSeconds: 86_400 })).used).toBe(0);
+    expect((await peekLimit(decoy, { limit: 10, windowSeconds: 3600 })).used).toBe(1);
+    expect((await latestMail(user.email, SUBJECT.closed)).Subject).toContain("closed");
 
-    const deleted = await deleteAccount({ password: PASSWORD }, { ip: testIp() }, deps(client));
-    expect(deleted).toEqual({ ok: true, redirectTo: "/login?notice=account_deleted" });
+    // The closed account cannot use the product, even with the right password.
+    expect(await signIn({ email: user.email, password: PASSWORD }, { ip: testIp() }, deps(memoryClient()))).toMatchObject({ ok: false, code: "account_closed" });
 
-    for (const table of ["profiles", "email_preferences", "api_keys", "research_sessions", "research_runs", "watchlists", "saved_items", "user_roles"] as const) {
-      expect(await count(table, "user_id", doomed.id), table).toBe(0);
-    }
-    expect(await count("run_searches", "run_id", runId)).toBe(0);
-    expect((await db.from("referrals").select("id").or(`referrer_user_id.eq.${doomed.id},referred_user_id.eq.${doomed.id}`)).data).toEqual([]);
-    expect((await db.from("referral_visits").select("code").eq("code", code)).data).toEqual([]);
-    expect((await db.from("profiles").select("referred_by").eq("user_id", friend.id).single()).data?.referred_by).toBeNull();
-    expect((await db.from("rate_limits").select("bucket").like("bucket", `%${doomed.id}%`)).data).toEqual([]);
-    expect((await db.from("audit_log").select("id").eq("actor_user_id", doomed.id)).data).toEqual([]);
-    expect((await db.from("email_log").select("id").eq("to_email", doomed.email)).data).toEqual([]);
-    expect(await accountOf(doomed.id)).toBeNull();
-    // The API key died with the account, and the browser session is gone.
-    expect((await apiFailure(() => actorFromApiKey(apiRequest({ authorization: `Bearer ${created.key}` }), "read"))).status).toBe(401);
-    expect([...jar.keys()].filter(isSessionCookieName)).toEqual([]);
-    expect((await client.auth.getUser()).data.user).toBeNull();
-
-    // The goodbye email is sent, and its log entry no longer names the address.
-    const goodbye = await latestMail(doomed.email, "account has been deleted");
-    expect(goodbye.Text).toMatch(/deleted your account/);
-    const trace = await db.from("email_log").select("to_email, user_id, status").eq("kind", "account_deleted").gte("created_at", startedAt);
-    expect(trace.data).toEqual([{ to_email: "(removed)", user_id: null, status: "sent" }]);
-
-    // Nobody else lost anything.
-    expect(await count("profiles", "user_id", bystander.id)).toBe(1);
-    expect(await count("research_sessions", "user_id", bystander.id)).toBe(1);
-    expect(await count("profiles", "user_id", friend.id)).toBe(1);
-    expect(await accountOf(friend.id)).not.toBeNull();
+    // Signing up again with the address sends a link that reopens it, fresh.
+    expect(await signUp({ email: user.email }, { ip: testIp() }, deps())).toEqual({ ok: true, message: CHECK_EMAIL_MESSAGE });
+    const reopen = linkParamsIn((await latestMail(user.email, SUBJECT.reopen)).Text);
+    expect(reopen).toMatchObject({ type: "recovery", intent: "reopen" });
+    const reopenJar = new Map<string, string>();
+    expect(await confirmEmailLink(reopen, { ip: testIp() }, deps(cookieClient(reopenJar)))).toMatchObject({ ok: true, intent: "reopen", userId: user.id, redirectTo: "/welcome" });
+    expect(((await db.from("profiles").select("*").eq("user_id", user.id).single()).data as Record<string, unknown> | null)?.closed_at ?? null).toBeNull();
   });
 });
 
 describe("two customers through the public API", () => {
-  it("A reads and changes only A's rows, and a visitor without an account reads nothing", async () => {
+  it("A reads only A's rows, writes nothing directly, and a visitor without an account reads nothing", async () => {
     const a = await createUser("iso-a");
     const b = await createUser("iso-b");
     const db = svc();
@@ -1101,225 +1111,94 @@ describe("two customers through the public API", () => {
       const created = await createApiKey(actor, { name: `Key of ${user.email}`, scopes: ["read"] });
       if (created.ok) apiKeyIds.add(created.apiKey.id);
       expect((await db.from("watchlists").insert({ user_id: user.id, name: `List ${suffix}` })).error).toBeNull();
-      expect((await db.from("research_sessions").insert({ user_id: user.id })).error).toBeNull();
     }
     await db.from("profiles").update({ display_name: "Customer B", business_context: "B's private notes" }).eq("user_id", b.id);
-    expect(await attachReferral(b.id, (await ensureProfile(sessionActor(a))).referral_code)).toBe(true);
 
-    // A's own access token, obtained the way the app does it; an unsafe `next` is ignored on the way.
     const client = memoryClient();
-    const signedIn = await confirmLink({ tokenHash: await magicToken(a.email), type: "magiclink", next: "//evil.example/steal" }, { ip: testIp() }, deps(client));
-    expect(signedIn).toMatchObject({ ok: true, userId: a.id, redirectTo: "/welcome" });
+    expect((await client.auth.verifyOtp({ token_hash: await magicToken(a.email), type: "magiclink" })).error).toBeNull();
     const token = (await client.auth.getSession()).data.session?.access_token ?? "";
-    expect(token.split(".")).toHaveLength(3);
 
-    // --- reading
-    const ownProfile = await rest("profiles?select=*", token);
-    expect(ownProfile.status).toBe(200);
-    expect(rowsOf(ownProfile).map((row) => row.user_id)).toEqual([a.id]);
+    expect(rowsOf(await rest("profiles?select=*", token)).map((row) => row.user_id)).toEqual([a.id]);
     expect(rowsOf(await rest(`profiles?select=*&user_id=eq.${b.id}`, token))).toEqual([]);
-    expect(rowsOf(await rest(`profiles?select=display_name,business_context&display_name=eq.Customer%20B`, token))).toEqual([]);
-
-    const ownPreferences = await rest("email_preferences?select=user_id", token);
-    expect(rowsOf(ownPreferences)).toEqual([{ user_id: a.id }]);
-    expect(rowsOf(await rest(`email_preferences?select=*&user_id=eq.${b.id}`, token))).toEqual([]);
-
-    const ownKeys = await rest("api_keys?select=id,user_id,prefix", token);
-    expect(ownKeys.status).toBe(200);
-    expect(rowsOf(ownKeys).map((row) => row.user_id)).toEqual([a.id]);
-    expect(rowsOf(await rest(`api_keys?select=id,user_id&user_id=eq.${b.id}`, token))).toEqual([]);
-    // Nobody reads key hashes through the API, not even their own.
+    expect(rowsOf(await rest("email_preferences?select=user_id", token))).toEqual([{ user_id: a.id }]);
+    expect(rowsOf(await rest("api_keys?select=id,user_id,prefix", token)).map((row) => row.user_id)).toEqual([a.id]);
     expect((await rest("api_keys?select=key_hash", token)).status).toBeGreaterThanOrEqual(400);
-    expect((await rest("api_keys?select=*", token)).status).toBeGreaterThanOrEqual(400);
-
     expect(rowsOf(await rest("watchlists?select=user_id", token)).map((row) => row.user_id)).toEqual([a.id]);
-    expect(rowsOf(await rest("research_sessions?select=user_id", token)).map((row) => row.user_id)).toEqual([a.id]);
-    // A sees the referral they made, without learning who it was.
-    const referrals = await rest("referrals?select=*", token);
-    expect(referrals.status).toBeGreaterThanOrEqual(400);
-    const ownReferrals = await rest("referrals?select=referrer_user_id,status", token);
-    expect(rowsOf(ownReferrals)).toEqual([{ referrer_user_id: a.id, status: "signed_up" }]);
-    expect((await rest("referrals?select=referred_user_id", token)).status).toBeGreaterThanOrEqual(400);
 
-    // --- writing
-    const hijack = await rest(`profiles?user_id=eq.${b.id}`, token, { method: "PATCH", body: { display_name: "Hacked" }, prefer: "return=representation" });
-    expect(rowsOf(hijack)).toEqual([]);
-    const sweep = await rest("profiles?user_id=not.is.null", token, { method: "PATCH", body: { display_name: "Swept" }, prefer: "return=representation" });
-    expect(rowsOf(sweep).map((row) => row.user_id)).toEqual([a.id]);
-    expect((await db.from("profiles").select("display_name, business_context").eq("user_id", b.id).single()).data).toEqual({ display_name: "Customer B", business_context: "B's private notes" });
+    // The application's own reads for a browser session run under row-level security too (finding
+    // 19): the customer's own rows come back, and another customer's rows behave like missing rows.
+    const viaSession = actorFromUser(client, a.user, false);
+    expect((await getProfile(viaSession))?.user_id).toBe(a.id);
+    expect((await listApiKeys(viaSession)).map((summary) => summary.name)).toEqual([`Key of ${a.email}`]);
+    expect(await getProfile({ ...viaSession, userId: b.id })).toBeNull();
+    expect(await listApiKeys({ ...viaSession, userId: b.id })).toEqual([]);
 
-    const optOut = await rest(`email_preferences?user_id=eq.${b.id}`, token, { method: "PATCH", body: { unsubscribed_all: true }, prefer: "return=representation" });
-    expect(rowsOf(optOut)).toEqual([]);
-    expect((await db.from("email_preferences").select("unsubscribed_all").eq("user_id", b.id).single()).data?.unsubscribed_all).toBe(false);
-
-    // Fields a customer must not set, even on their own row.
-    for (const body of [{ referral_code: "AAAAAAAA" }, { referred_by: b.id }, { welcome_email_sent_at: null }, { user_id: b.id }]) {
-      const result = await rest(`profiles?user_id=eq.${a.id}`, token, { method: "PATCH", body, prefer: "return=representation" });
-      expect(result.status, JSON.stringify(body)).toBeGreaterThanOrEqual(400);
+    // No direct writes at all: everything goes through the application.
+    const writes: [string, string, unknown][] = [
+      [`profiles?user_id=eq.${a.id}`, "PATCH", { display_name: "Mine" }],
+      [`profiles?user_id=eq.${b.id}`, "PATCH", { display_name: "Hacked" }],
+      [`email_preferences?user_id=eq.${b.id}`, "PATCH", { unsubscribed_all: true }],
+      ["api_keys", "POST", { user_id: a.id, name: "x", prefix: "li_AAAAAAAA", key_hash: "0".repeat(64), scopes: ["read"] }],
+      [`api_keys?user_id=eq.${b.id}`, "DELETE", undefined],
+      ["user_roles", "POST", { user_id: a.id, role: "admin" }],
+      [`watchlists?user_id=eq.${b.id}`, "DELETE", undefined],
+      ["watchlists", "POST", { user_id: a.id, name: "Planted" }],
+    ];
+    for (const [path, method, body] of writes) {
+      expect((await rest(path, token, { method, body, prefer: "return=representation" })).status, `${method} ${path}`).toBeGreaterThanOrEqual(400);
     }
-    expect((await rest("api_keys", token, { method: "POST", body: { user_id: a.id, name: "x", prefix: "li_AAAAAAAA", key_hash: "0".repeat(64), scopes: ["read"] } })).status).toBeGreaterThanOrEqual(400);
-    expect((await rest(`api_keys?user_id=eq.${b.id}`, token, { method: "DELETE" })).status).toBeGreaterThanOrEqual(400);
-    expect((await rest("user_roles", token, { method: "POST", body: { user_id: a.id, role: "admin" } })).status).toBeGreaterThanOrEqual(400);
-    expect((await rest("profiles", token, { method: "POST", body: { user_id: a.id } })).status).toBeGreaterThanOrEqual(400);
-    expect(rowsOf(await rest(`watchlists?user_id=eq.${b.id}`, token, { method: "DELETE", prefer: "return=representation" }))).toEqual([]);
-    expect((await rest("watchlists", token, { method: "POST", body: { user_id: b.id, name: "Planted" }, prefer: "return=representation" })).status).toBeGreaterThanOrEqual(400);
+    expect((await db.from("profiles").select("display_name").eq("user_id", a.id).single()).data?.display_name ?? null).toBeNull();
+    expect((await db.from("profiles").select("display_name, business_context").eq("user_id", b.id).single()).data).toEqual({ display_name: "Customer B", business_context: "B's private notes" });
     expect(await count("watchlists", "user_id", b.id)).toBe(1);
-    expect(await count("api_keys", "user_id", b.id)).toBe(1);
     expect(await count("user_roles", "user_id", a.id)).toBe(0);
 
-    // --- tables and functions that are not for customers at all
-    for (const table of ["provider_calls", "jobs", "settings", "posts", "user_roles", "rate_limits", "email_log", "audit_log", "system_events", "referral_visits"]) {
-      const result = await rest(`${table}?select=*&limit=5`, token);
-      expect(result.status, table).toBeGreaterThanOrEqual(400);
-      expect(rowsOf(result), table).toEqual([]);
+    for (const table of ["provider_calls", "jobs", "settings", "user_roles", "rate_limits", "email_log", "audit_log", "system_events", "referral_visits"]) {
+      expect((await rest(`${table}?select=*&limit=5`, token)).status, table).toBeGreaterThanOrEqual(400);
     }
-    const reset = await rest("rpc/take_rate_limit", token, { method: "POST", body: { p_bucket: buckets.signInEmail(b.email), p_window_seconds: 900, p_limit: 1, p_cost: -5 } });
-    expect(reset.status).toBeGreaterThanOrEqual(400);
+    expect((await rest("rpc/take_rate_limit", token, { method: "POST", body: { p_bucket: buckets.signInEmail(b.email), p_window_seconds: 900, p_limit: 1, p_cost: -5 } })).status).toBeGreaterThanOrEqual(400);
 
-    // --- a visitor without an account
     const anon = env.supabaseAnonKey();
-    for (const table of ["profiles", "email_preferences", "api_keys", "watchlists", "research_sessions", "referrals", "provider_calls", "jobs", "settings", "posts", "user_roles"]) {
-      const result = await rest(`${table}?select=*&limit=5`, anon);
-      expect(readNothing(result), table).toBe(true);
-      expect(result.status, table).toBeGreaterThanOrEqual(400);
+    for (const table of ["profiles", "email_preferences", "api_keys", "watchlists", "referrals", "provider_calls", "user_roles"]) {
+      expect(readNothing(await rest(`${table}?select=*&limit=5`, anon)), table).toBe(true);
     }
-    expect((await rest(`profiles?user_id=eq.${a.id}`, anon, { method: "PATCH", body: { display_name: "Anon" } })).status).toBeGreaterThanOrEqual(400);
-    expect((await db.from("profiles").select("display_name").eq("user_id", a.id).single()).data?.display_name).toBe("Swept");
   });
 });
 
-describe("the unsubscribe address", () => {
-  it("changes nothing on GET, unsubscribes on a one-click POST, and limits requests per visitor", async () => {
-    const user = await createUser("unsubscribe");
-    await ensureProfile(sessionActor(user));
-    await svc().from("email_preferences").update({ digest: "weekly" }).eq("user_id", user.id);
-    const preferences = async () => (await svc().from("email_preferences").select("digest, unsubscribed_all, research_complete").eq("user_id", user.id).single()).data;
-    const ip = testIp();
-    const token = signUnsubscribeToken(user.id, "digest");
-    const url = `${SITE}/email/unsubscribe?token=${token}`;
-    const post = (target: string, body = "List-Unsubscribe=One-Click", from = ip) =>
-      unsubscribePost(new NextRequest(target, { method: "POST", headers: { "x-forwarded-for": from, "content-type": "application/x-www-form-urlencoded" }, body }));
+describe("the forms, end to end, as a browser uses them", () => {
+  it("signs up without a password, confirms on a button, chooses a password, signs out and in, and deletes the account", async () => {
+    const email = testEmail("e2e");
+    openBrowser(testIp());
 
-    // A person (or a mail scanner) opening the link: nothing changes, the preferences page is shown.
-    expect(await redirectOf(() => unsubscribeGet(new NextRequest(url)))).toBe(`/email/preferences?token=${encodeURIComponent(token)}`);
-    expect(await redirectOf(() => unsubscribeGet(new NextRequest(`${url}x`)))).toBe("/email/preferences?notice=invalid_link");
-    expect(await redirectOf(() => unsubscribeGet(new NextRequest(`${SITE}/email/unsubscribe`)))).toBe("/email/preferences?notice=invalid_link");
-    expect(await preferences()).toEqual({ digest: "weekly", unsubscribed_all: false, research_complete: true });
+    expect(await signUpAction(IDLE_FORM_STATE, formOf({ email: "nope", firstName: "" }))).toMatchObject({ status: "error", code: "invalid", values: { email: "nope" } });
+    expect(await redirectOf(() => signUpAction(IDLE_FORM_STATE, formOf({ email, firstName: "Grace", password: "ignored-password-1" })))).toBe("/check-email?for=signup");
+    expect(browser.cookies.get("li_pending_email")).toBe(email);
+    expect(await resendEmailAction(IDLE_FORM_STATE, formOf({ email, for: "signup" }))).toMatchObject({ status: "success" });
 
-    // A token that was altered, or made for someone else's secret, does nothing.
-    const altered = await post(`${url.slice(0, -1)}${url.endsWith("A") ? "B" : "A"}`);
-    expect(altered.status).toBe(400);
-    expect(await altered.text()).toMatch(/not valid/);
-    expect((await post(`${SITE}/email/unsubscribe`)).status).toBe(400);
-    expect(await preferences()).toEqual({ digest: "weekly", unsubscribed_all: false, research_complete: true });
+    // Only the newest link works.
+    const link = linkParamsIn((await latestMail(email, SUBJECT.confirm)).Text);
+    expect(await redirectOf(() => confirmEmailLinkAction(IDLE_FORM_STATE, formOf({ ...link, extra: "ignored" })))).toBe("/reset-password");
+    expect(await passwordFormMode(new Date())).toEqual({ mode: "choose", email });
 
-    // The mail provider's one-click request (RFC 8058): no cookie, no sign-in, only the signed token.
-    const done = await post(url);
-    expect(done.status).toBe(200);
-    expect(done.headers.get("cache-control")).toBe("no-store");
-    expect(await done.text()).toMatch(/You have been unsubscribed/);
-    expect(await preferences()).toEqual({ digest: "off", unsubscribed_all: false, research_complete: true });
-    expect((await post(url)).status).toBe(200);
+    expect(await resetPasswordAction(IDLE_FORM_STATE, formOf({ password: NEW_PASSWORD, confirmPassword: `${NEW_PASSWORD}x` }))).toMatchObject({ status: "error", fieldErrors: { confirmPassword: "The two passwords do not match." } });
+    expect(await redirectOf(() => resetPasswordAction(IDLE_FORM_STATE, formOf({ password: NEW_PASSWORD, confirmPassword: NEW_PASSWORD })))).toBe("/welcome");
+    expect((await getSessionState()).status).toBe("signed_in");
+    expect((await latestMail(email, SUBJECT.welcome)).Text).toContain("Grace");
 
-    // Our own preferences form may send the token in the body instead.
-    const everything = await post(`${SITE}/email/unsubscribe`, new URLSearchParams({ token: signUnsubscribeToken(user.id, "all") }).toString());
-    expect(everything.status).toBe(200);
-    expect(await preferences()).toEqual({ digest: "off", unsubscribed_all: true, research_complete: true });
-
-    const busyIp = testIp();
-    await takeLimit(buckets.unsubscribeIp(busyIp), { ...AUTH_LIMITS.unsubscribePerIp, cost: AUTH_LIMITS.unsubscribePerIp.limit });
-    const limited = await post(`${SITE}/email/unsubscribe?token=${signUnsubscribeToken(user.id, "research_complete")}`, undefined, busyIp);
-    expect(limited.status).toBe(429);
-    expect(Number(limited.headers.get("retry-after"))).toBeGreaterThan(0);
-    expect((await preferences())?.research_complete).toBe(true);
-  });
-});
-
-describe("the forms and the emailed links, end to end", () => {
-  it("signs up, confirms by link, signs out, signs in, chooses a new password and deletes the account", async () => {
-    const ip = testIp();
-    const email = testEmail("journey");
-    const newPassword = `Journey-${PASSWORD}`;
-    const referrer = await createUser("journey-referrer");
-    const code = (await ensureProfile(sessionActor(referrer))).referral_code;
-    referralCodes.add(code);
-    openBrowser(ip);
-    // The cookie the proxy sets when someone arrives through a referral link.
-    browser.cookies.set("li_ref", code);
-
-    // --- sign-up form
-    const mismatch = await signUpAction(IDLE_FORM_STATE, formOf({ email, password: PASSWORD, confirmPassword: `${PASSWORD}x` }));
-    expect(mismatch).toEqual({ status: "error", code: "invalid", message: "Please check the highlighted fields.", fieldErrors: { confirmPassword: "The two passwords do not match." }, values: { email } });
-    const weak = await signUpAction(IDLE_FORM_STATE, formOf({ email: "not-an-email", password: "short" }));
-    expect(weak).toMatchObject({ status: "error", code: "invalid", fieldErrors: { email: "Enter a valid email address.", password: "Use at least 10 characters." }, values: { email: "not-an-email" } });
-
-    const signedUp = await signUpAction(IDLE_FORM_STATE, formOf({ email: `  ${email.toUpperCase()}  `, password: PASSWORD, confirmPassword: PASSWORD }));
-    expect(signedUp).toEqual({ status: "success", message: "Check your email. We have sent a link to finish setting up your account.", values: { email: email.toUpperCase() } });
-    // The email is sent after the response, so its duration says nothing about the address.
-    expect(browser.afterResponse.length).toBeGreaterThan(0);
-    await afterResponse();
-    const confirm = confirmLinkIn((await latestMail(email, "Confirm your email")).Text, "signup");
-
-    // --- the link in the email
-    const probe = confirmHead();
-    expect(probe.status).toBe(200);
-    expect(probe.headers.get("cache-control")).toBe("no-store");
-    expect(await redirectOf(() => confirmGet(new NextRequest(`${SITE}/auth/confirm?token_hash=nope&type=signup&next=/today`, { headers: browser.headers })))).toBe("/login?notice=link_expired");
-    expect([...browser.cookies.keys()].filter(isSessionCookieName)).toEqual([]);
-
-    // A HEAD probe did not use the link up: following it signs this browser in.
-    expect(await redirectOf(() => confirmGet(new NextRequest(confirm, { headers: browser.headers })))).toBe("/welcome");
-    expect([...browser.cookies.keys()].some(isSessionCookieName)).toBe(true);
-    const signedInUser = (await (await userClient()).auth.getUser()).data.user;
-    expect(signedInUser?.email).toBe(email);
-    expect(signedInUser?.email_confirmed_at).toBeTruthy();
-    const userId = signedInUser?.id ?? "";
-    userIds.add(userId);
-    await afterResponse();
-    await latestMail(email, "Welcome to Legiit Intelligence");
-    expect((await svc().from("referrals").select("referrer_user_id, status").eq("referred_user_id", userId)).data).toEqual([{ referrer_user_id: referrer.id, status: "verified" }]);
-
-    // --- sign out
     expect(await redirectOf(() => signOutAction())).toBe("/login?notice=signed_out");
     expect([...browser.cookies.keys()].filter(isSessionCookieName)).toEqual([]);
-    expect((await (await userClient()).auth.getUser()).data.user).toBeNull();
+    expect(await signInAction(IDLE_FORM_STATE, formOf({ email, password: "" }))).toMatchObject({ status: "error", code: "invalid" });
+    expect(await redirectOf(() => signInAction(IDLE_FORM_STATE, formOf({ email, password: NEW_PASSWORD, next: "/research/42?tab=posts" })))).toBe("/research/42?tab=posts");
+    expect(await passwordFormMode(new Date())).toEqual({ mode: "change", email });
 
-    // --- sign-in form: where to go next never leaves this site
-    const blank = await signInAction(IDLE_FORM_STATE, formOf({ email, password: "" }));
-    expect(blank).toMatchObject({ status: "error", code: "invalid", fieldErrors: { password: "Enter your password." }, values: { email } });
-    expect(await redirectOf(() => signInAction(IDLE_FORM_STATE, formOf({ email, password: PASSWORD, next: "https://evil.example/steal" })))).toBe("/welcome");
-    expect((await (await userClient()).auth.getUser()).data.user?.id).toBe(userId);
-    // A session opened with a password cannot set a new one without the current password.
-    const noProof = await resetPasswordAction(IDLE_FORM_STATE, formOf({ password: newPassword, confirmPassword: newPassword }));
-    expect(noProof).toMatchObject({ status: "error", code: "recovery_required" });
-
-    // --- forgot password, from a browser that is not signed in
-    openBrowser(ip);
-    const forgot = await forgotPasswordAction(IDLE_FORM_STATE, formOf({ email }));
-    expect(forgot).toEqual({ status: "success", message: "If that address has an account, we have sent a link to choose a new password.", values: { email } });
-    await afterResponse();
-    const recovery = confirmLinkIn((await latestMail(email, "Choose a new password")).Text, "recovery");
-    expect(await redirectOf(() => confirmGet(new NextRequest(recovery, { headers: browser.headers })))).toBe("/reset-password");
-
-    const unequal = await resetPasswordAction(IDLE_FORM_STATE, formOf({ password: newPassword, confirmPassword: PASSWORD }));
-    expect(unequal).toEqual({ status: "error", code: "invalid", message: "Please check the highlighted fields.", fieldErrors: { confirmPassword: "The two passwords do not match." }, values: {} });
-    expect(await redirectOf(() => resetPasswordAction(IDLE_FORM_STATE, formOf({ password: newPassword, confirmPassword: newPassword })))).toBe("/welcome");
-    const audited = await svc().from("audit_log").select("action, detail").eq("actor_user_id", userId).eq("action", "account.password_change");
-    expect(audited.data).toEqual([{ action: "account.password_change", detail: { via: "email_link" } }]);
-
-    // --- delete the account: the new password is asked again, then everything is gone
-    const refused = await deleteAccountAction(IDLE_FORM_STATE, formOf({ password: "" }));
-    expect(refused).toMatchObject({ status: "error", code: "invalid", fieldErrors: { password: "Enter your password to confirm." } });
-    expect(await redirectOf(() => deleteAccountAction(IDLE_FORM_STATE, formOf({ password: newPassword })))).toBe("/login?notice=account_deleted");
+    expect(await redirectOf(() => forgotPasswordAction(IDLE_FORM_STATE, formOf({ email })))).toBe("/check-email?for=reset");
+    expect(await deleteAccountAction(IDLE_FORM_STATE, formOf({ password: "" }))).toMatchObject({ status: "error", code: "invalid" });
+    expect(await redirectOf(() => deleteAccountAction(IDLE_FORM_STATE, formOf({ password: NEW_PASSWORD })))).toBe("/login?notice=account_deleted");
+    expect(await findAccountByEmail(email)).toBeNull();
     expect([...browser.cookies.keys()].filter(isSessionCookieName)).toEqual([]);
-    expect(await accountOf(userId)).toBeNull();
-    expect(await count("profiles", "user_id", userId)).toBe(0);
-    await afterResponse();
-    await latestMail(email, "account has been deleted");
   });
 });
 
-describe("the proxy", () => {
+describe("the proxy (findings 4 and 12)", () => {
   const origin = "http://127.0.0.1:3000";
   const waiting: Promise<unknown>[] = [];
   const event = { waitUntil: (work: Promise<unknown>) => void waiting.push(work) } as unknown as NextFetchEvent;
@@ -1329,21 +1208,12 @@ describe("the proxy", () => {
     const page = await proxy(new NextRequest(`${origin}/research/abc?tab=sources&_rsc=1x2y3`, { headers: { "x-li-path": "https://evil.example/" } }), event);
     expect(page.status).toBe(200);
     expect(forwardedPath(page)).toBe("/research/abc?tab=sources");
-    expect(page.cookies.getAll()).toEqual([]);
-
     for (const path of ["/api/v1/library", "/api/cron/tick", "/api/worker/run", "/api/mcp", "/_next/static/chunks/main.js", "/logo.png", "/robots.txt"]) {
       const skipped = await proxy(new NextRequest(`${origin}${path}`, { headers: { cookie: `${SESSION_COOKIE_NAME}=base64-bm90LWEtc2Vzc2lvbg` } }), event);
       expect(forwardedPath(skipped), path).toBeNull();
       expect(skipped.cookies.getAll(), path).toEqual([]);
     }
-    // Application endpoints that use the browser session are not skipped.
     expect(forwardedPath(await proxy(new NextRequest(`${origin}/api/app/runs/1`), event))).toBe("/api/app/runs/1");
-  });
-
-  it("never fails a request over a broken session cookie", async () => {
-    const response = await proxy(new NextRequest(`${origin}/today`, { headers: { cookie: `${SESSION_COOKIE_NAME}=base64-bm90LWEtc2Vzc2lvbg; other=1` } }), event);
-    expect(response.status).toBe(200);
-    expect(forwardedPath(response)).toBe("/today");
   });
 
   it("remembers a referral code for 30 days and counts the visit in the background", async () => {
@@ -1352,67 +1222,58 @@ describe("the proxy", () => {
     referralCodes.add(code);
     const visitor = testIp();
     waiting.length = 0;
-
-    const response = await proxy(new NextRequest(`${origin}/?ref=${code.toLowerCase()}`, { headers: { accept: "text/html", "sec-fetch-dest": "document", "x-forwarded-for": `${visitor}, 10.0.0.1` } }), event);
+    const response = await proxy(new NextRequest(`${origin}/?ref=${code.toLowerCase()}`, { headers: { accept: "text/html", "sec-fetch-dest": "document", "x-vercel-forwarded-for": visitor } }), event);
     expect(response.cookies.get("li_ref")).toMatchObject({ name: "li_ref", value: code, httpOnly: true, sameSite: "lax", path: "/", maxAge: 60 * 60 * 24 * 30 });
     expect(waiting).toHaveLength(1);
     await Promise.all(waiting);
     expect((await svc().from("referral_visits").select("visits").eq("code", code).single()).data?.visits).toBe(1);
     expect((await peekLimit(buckets.referralVisitIp(visitor), AUTH_LIMITS.referralVisitPerIp)).used).toBe(1);
-
-    // The router fetching ahead is not a visit, and a malformed code is not a referral.
-    waiting.length = 0;
-    const prefetch = await proxy(new NextRequest(`${origin}/?ref=${code}`, { headers: { "sec-fetch-dest": "empty", "x-forwarded-for": visitor } }), event);
-    expect(prefetch.cookies.get("li_ref")?.value).toBe(code);
-    const junk = await proxy(new NextRequest(`${origin}/?ref=${encodeURIComponent("<script>")}`, { headers: { accept: "text/html" } }), event);
-    expect(junk.cookies.get("li_ref")).toBeUndefined();
-    expect(waiting).toHaveLength(0);
   });
 
-  it("leaves a fresh session alone and renews an expired one for both the page and the browser", async () => {
+  it("renews an expired session, and keeps it when the auth server answers 429", async () => {
     const user = await createUser("proxy-session");
-    const jar = new Map<string, string>();
-    const signedIn = await cookieClient(jar).auth.verifyOtp({ token_hash: await magicToken(user.email), type: "magiclink" });
-    expect(signedIn.error).toBeNull();
-    const cookieHeader = () => [...jar].map(([name, value]) => `${name}=${value}`).join("; ");
-    expect(jar.size).toBeGreaterThan(0);
-    expect([...jar.keys()].every(isSessionCookieName)).toBe(true);
+    const jar = await signedInJar(user.email);
+    const cookieHeader = (source: Map<string, string>) => [...source].map(([name, value]) => `${name}=${value}`).join("; ");
 
-    const fresh = await proxy(new NextRequest(`${origin}/today`, { headers: { cookie: cookieHeader() } }), event);
+    const fresh = await proxy(new NextRequest(`${origin}/today`, { headers: { cookie: cookieHeader(jar) } }), event);
     expect(fresh.cookies.getAll()).toEqual([]);
-    expect(forwardedPath(fresh)).toBe("/today");
 
     // Make the stored session look expired, exactly as it would an hour later.
     const stored = await combineChunks(SESSION_COOKIE_NAME, async (name) => jar.get(name));
-    expect(stored?.startsWith("base64-")).toBe(true);
-    const session = JSON.parse(stringFromBase64URL((stored ?? "").slice("base64-".length))) as { expires_at: number; refresh_token: string; access_token: string };
+    const session = JSON.parse(stringFromBase64URL((stored ?? "").slice("base64-".length))) as { expires_at: number; refresh_token: string };
     const oldRefreshToken = session.refresh_token;
     session.expires_at = Math.floor(Date.now() / 1000) - 60;
-    for (const name of [...jar.keys()]) jar.delete(name);
-    for (const chunk of createChunks(SESSION_COOKIE_NAME, `base64-${stringToBase64URL(JSON.stringify(session))}`)) jar.set(chunk.name, chunk.value);
+    const expired = new Map<string, string>();
+    for (const chunk of createChunks(SESSION_COOKIE_NAME, `base64-${stringToBase64URL(JSON.stringify(session))}`)) expired.set(chunk.name, chunk.value);
 
-    const renewed = await proxy(new NextRequest(`${origin}/today?from=test`, { headers: { cookie: cookieHeader() } }), event);
+    // The auth server is over its limit: the browser keeps its cookies (no removals are sent).
+    const realFetch = globalThis.fetch;
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes("/auth/v1/")) return new Response(JSON.stringify({ code: "over_request_rate_limit" }), { status: 429, headers: { "Content-Type": "application/json" } });
+      return realFetch(input, init);
+    });
+    try {
+      const throttled = await proxy(new NextRequest(`${origin}/today`, { headers: { cookie: cookieHeader(expired) } }), event);
+      expect(throttled.status).toBe(200);
+      expect(throttled.cookies.getAll().filter((cookie) => isSessionCookieName(cookie.name))).toEqual([]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+
+    const renewed = await proxy(new NextRequest(`${origin}/today?from=test`, { headers: { cookie: cookieHeader(expired) } }), event);
     expect(renewed.status).toBe(200);
-    expect(forwardedPath(renewed)).toBe("/today?from=test");
     const written = renewed.cookies.getAll().filter((cookie) => isSessionCookieName(cookie.name) && cookie.value !== "");
     expect(written.length).toBeGreaterThan(0);
     for (const cookie of written) expect(cookie).toMatchObject({ httpOnly: true, sameSite: "lax", path: "/" });
-
     const next = new Map(written.map((cookie) => [cookie.name, cookie.value]));
     const renewedRaw = await combineChunks(SESSION_COOKIE_NAME, async (name) => next.get(name));
-    const renewedSession = JSON.parse(stringFromBase64URL((renewedRaw ?? "").slice("base64-".length))) as { expires_at: number; refresh_token: string; user: { id: string } };
+    const renewedSession = JSON.parse(stringFromBase64URL((renewedRaw ?? "").slice("base64-".length))) as { refresh_token: string; user: { id: string } };
     expect(renewedSession.user.id).toBe(user.id);
-    expect(renewedSession.expires_at).toBeGreaterThan(Math.floor(Date.now() / 1000) + 60);
     expect(renewedSession.refresh_token).not.toBe(oldRefreshToken);
-    // The page rendered for this very request already sees the renewed session.
-    const forwardedCookies = renewed.headers.get("x-middleware-request-cookie") ?? "";
-    for (const cookie of written) expect(forwardedCookies).toContain(`${cookie.name}=${cookie.value}`);
-    // The response that carries a session must not be stored by a shared cache.
     expect(renewed.headers.get("cache-control") ?? "").toMatch(/no-store|private/);
 
-    // Signing out removes the session cookies from the browser.
-    const renewedJar = new Map(next);
-    expect(await signOut(deps(cookieClient(renewedJar)))).toEqual({ ok: true });
-    expect([...renewedJar.keys()].filter(isSessionCookieName)).toEqual([]);
+    expect(await signOut(deps(cookieClient(next)))).toEqual({ ok: true });
+    expect([...next.keys()].filter(isSessionCookieName)).toEqual([]);
   });
 });

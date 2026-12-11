@@ -1,8 +1,9 @@
 import "server-only";
-import { FatalError } from "@/lib/errors";
+import { sendNotification } from "@/lib/agents/notify";
 import type { JobHandler } from "@/lib/jobs/types";
 
-/** Placeholder for "email.send" jobs: the module that owns this job type replaces the body. */
-export const handle: JobHandler<"email.send"> = async () => {
-  throw new FatalError("This job type is not available yet", { code: "handler_missing" });
+/** "email.send": research finished, digests and content alerts (src/lib/agents/notify.ts). */
+export const handle: JobHandler<"email.send"> = async (payload, ctx) => {
+  const now = new Date();
+  return sendNotification(payload, { policy: ctx.policy, now });
 };

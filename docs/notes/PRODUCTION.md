@@ -44,3 +44,30 @@ Read-only checks against the live services. No values of secrets are recorded he
   POSTGRES_*, SUPABASE_*, NEXT_PUBLIC_SUPABASE_URL, NEXT_PUBLIC_SUPABASE_ANON_KEY,
   NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY (production only). The new app also needs NEXT_PUBLIC_SITE_URL,
   APP_SECRET, RESEND_API_KEY and EMAIL_FROM, and the Supabase variables for the preview target.
+
+## Deploying (checked 2026-12-11)
+
+- The Vercel command-line tool refuses the project-scoped token ("can't read your account"). Deployments are
+  created through the REST API instead: upload each tracked file (`POST /v2/files`), then
+  `POST /v13/deployments` with `project` set to the existing project and no `target` (a preview). A preview of the
+  foundation built and reached READY on Vercel (Node 26.x, Next.js 16.5.1) on the first attempt.
+- Previews are behind Vercel Authentication ("all except custom domains"), so automated checks of a preview need
+  a Protection Bypass for Automation secret, which only the owner may create or approve. The production domain is
+  not behind that protection, so the worker's calls to itself work once a deployment is promoted.
+- Production already has the variables the new app reads for Supabase (`NEXT_PUBLIC_SUPABASE_URL`,
+  `NEXT_PUBLIC_SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`), xAI (`XAI_API_KEY`), `CRON_SECRET` and
+  `ADMIN_EMAILS`. Still to add: `APP_SECRET` (generated, never shown), `NEXT_PUBLIC_SITE_URL`, `RESEND_API_KEY`
+  and `EMAIL_FROM` (the owner adds the Resend key directly in Vercel). Previews lack the Supabase variables.
+- Variables the old app used and the new app ignores: `XAI_MODEL`, `TOKEN_ENCRYPTION_KEY`, `COLLECTION_ENABLED`,
+  `NEXT_PUBLIC_APP_URL`, `POSTGRES_*`, `SUPABASE_JWT_SECRET`, `SUPABASE_SECRET_KEY`, `SUPABASE_PUBLISHABLE_KEY`.
+
+## Applied to production (2026-12-11, 11:55 UTC)
+
+- Migrations 0001–0010 applied to the live project through the Management API, one transaction per file, after a
+  pre-flight check that refuses anything that drops or truncates outside the `intel` schema. Result: 45 tables and
+  33 functions in `intel`, identical to the tested local database; 12 agents seeded. Table privileges match the
+  local database exactly: `anon` none, `authenticated` read-only on 17 tables (row-level security limits each
+  customer to their own rows), `service_role` full.
+- The Data API now exposes `public, graphql_public, intel` (the update reported a time-out but the setting reads
+  back as applied).
+- Not touched: anything in `public` or `auth`, the old app's trigger on new accounts, auth settings.

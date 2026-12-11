@@ -1,8 +1,12 @@
 import "server-only";
-import { FatalError } from "@/lib/errors";
 import type { JobHandler } from "@/lib/jobs/types";
+import { runContent } from "@/lib/research/content";
 
-/** Placeholder for "content.generate" jobs: the module that owns this job type replaces the body. */
-export const handle: JobHandler<"content.generate"> = async () => {
-  throw new FatalError("This job type is not available yet", { code: "handler_missing" });
+/**
+ * "content.generate": write the drafts a customer asked for, from a conversation's latest report
+ * or from a finding. A draft that is no longer pending is left alone.
+ */
+export const handle: JobHandler<"content.generate"> = async (payload, ctx) => {
+  const now = new Date();
+  return runContent(payload.draftId, ctx, now);
 };

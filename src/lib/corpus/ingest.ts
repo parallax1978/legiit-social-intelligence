@@ -573,10 +573,13 @@ export async function ingestOutcome(input: IngestInput): Promise<IngestResult> {
     if (replay) continue;
 
     const flags = [...post.flags];
-    if (known && known.creator_id !== claimedCreator) flags.push("author_mismatch");
+    // A reading that names a different author than the stored post is not about that post: keep it on
+    // record for review, but never let it change the post's numbers, corroborate it or revive it.
+    const mismatched = known !== null && known.creator_id !== claimedCreator;
+    if (mismatched) flags.push("author_mismatch", FLAG_REJECTED);
 
     let verdict: ObservationVerdict = { flags: [], evidence: null };
-    if (known) {
+    if (known && !mismatched) {
       const priorAt = toDate(known.metrics_observed_at);
       const rejected = rejectedViews.get(known.id);
       verdict = judgeObservation(

@@ -1,34 +1,47 @@
 import "server-only";
-import { createServerClient, type CookieOptionsWithName } from "@supabase/ssr";
+import { createServerClient } from "@supabase/ssr";
 import { io } from "next/cache";
 import { cookies } from "next/headers";
+import { isSessionCookieName, sessionCookieOptions, sessionWrites, watchAuthCalls, type AuthCallWatch } from "@/lib/auth/session-cookie";
 import { env } from "@/lib/env";
 import type { Database } from "./database.types";
 import type { Db } from "./service";
 
-/**
- * Name of this application's session cookie (long sessions are split into `li-auth.0`, `li-auth.1`, …).
- * Deliberately not the Supabase default: the Supabase project is shared with the previous
- * application, and the two must never read or overwrite each other's browser session.
- */
-export const SESSION_COOKIE_NAME = "li-auth";
+export { SESSION_COOKIE_NAME, isSessionCookieName, sessionCookieOptions } from "@/lib/auth/session-cookie";
+
+/** The cookie-bound client together with what it saw of the auth server during this request. */
+export type SessionClient = { db: Db; authCalls: AuthCallWatch };
 
 /**
- * How the session cookie is written. `src/proxy.ts` and `userClient()` must use the same options.
- * HttpOnly: the browser never talks to Supabase directly, so scripts have no reason to read it.
+ * `userClient()` plus its auth-call watch: `authCalls.troubled()` tells whether the auth server
+ * was busy (429), failing (5xx) or unreachable during this request, so that a missing user can be
+ * told apart from an auth server that could not answer.
  */
-export function sessionCookieOptions(): CookieOptionsWithName {
-  return {
-    name: SESSION_COOKIE_NAME,
-    path: "/",
-    sameSite: "lax",
-    httpOnly: true,
-    secure: env.siteUrl().startsWith("https://"),
-  };
-}
-
-export function isSessionCookieName(name: string): boolean {
-  return name === SESSION_COOKIE_NAME || name.startsWith(`${SESSION_COOKIE_NAME}.`) || name.startsWith(`${SESSION_COOKIE_NAME}-`);
+export async function sessionClient(): Promise<SessionClient> {
+  // First: the Supabase client reads the clock, which must not happen inside a prerender
+  // (docs/notes/NEXT_CONVENTIONS.md, section 3h).
+  await io();
+  const store = await cookies();
+  const authCalls = watchAuthCalls();
+  const db = createServerClient<Database, "intel">(env.supabaseUrl(), env.supabaseAnonKey(), {
+    db: { schema: "intel" },
+    cookieOptions: sessionCookieOptions(),
+    global: { fetch: authCalls.fetch },
+    cookies: {
+      getAll() {
+        return store.getAll();
+      },
+      setAll(cookiesToSet) {
+        try {
+          // A session is never dropped because the auth server was busy (429) or failing (5xx).
+          for (const { name, value, options } of sessionWrites(cookiesToSet, authCalls.troubled())) store.set(name, value, options);
+        } catch {
+          // Rendering a Server Component: cookies are read-only here. The proxy refreshes the session.
+        }
+      },
+    },
+  });
+  return { db, authCalls };
 }
 
 /**
@@ -39,26 +52,7 @@ export function isSessionCookieName(name: string): boolean {
  * a Route Handler; while rendering, the session is kept fresh by `src/proxy.ts` instead.
  */
 export async function userClient(): Promise<Db> {
-  // First: the Supabase client reads the clock, which must not happen inside a prerender
-  // (docs/notes/NEXT_CONVENTIONS.md, section 3h).
-  await io();
-  const store = await cookies();
-  return createServerClient<Database, "intel">(env.supabaseUrl(), env.supabaseAnonKey(), {
-    db: { schema: "intel" },
-    cookieOptions: sessionCookieOptions(),
-    cookies: {
-      getAll() {
-        return store.getAll();
-      },
-      setAll(cookiesToSet) {
-        try {
-          for (const { name, value, options } of cookiesToSet) store.set(name, value, options);
-        } catch {
-          // Rendering a Server Component: cookies are read-only here. The proxy refreshes the session.
-        }
-      },
-    },
-  });
+  return (await sessionClient()).db;
 }
 
 /**

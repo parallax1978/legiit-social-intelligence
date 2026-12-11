@@ -351,14 +351,14 @@ isOneToOne: false
                   ]
                 },"profiles": {
                   Row: {
-                    "business_context": string | null,"created_at": string,"display_name": string | null,"focus": NonNullable<Json>,"last_seen_at": string | null,"onboarding_status": string,"referral_code": string,"referred_by": string | null,"theme": string,"timezone": string | null,"updated_at": string,"user_id": string,"welcome_email_sent_at": string | null,"x_handle": string | null
+                    "business_context": string | null,"closed_at": string | null,"created_at": string,"display_name": string | null,"focus": NonNullable<Json>,"last_seen_at": string | null,"onboarding_status": string,"referral_code": string,"referred_by": string | null,"theme": string,"timezone": string | null,"updated_at": string,"user_id": string,"welcome_email_sent_at": string | null,"x_handle": string | null
                   }
                   ComputedFields: never
                   Insert: {
-                    "business_context"?: string | null,"created_at"?: string,"display_name"?: string | null,"focus"?: NonNullable<Json>,"last_seen_at"?: string | null,"onboarding_status"?: string,"referral_code"?: string,"referred_by"?: string | null,"theme"?: string,"timezone"?: string | null,"updated_at"?: string,"user_id": string,"welcome_email_sent_at"?: string | null,"x_handle"?: string | null
+                    "business_context"?: string | null,"closed_at"?: string | null,"created_at"?: string,"display_name"?: string | null,"focus"?: NonNullable<Json>,"last_seen_at"?: string | null,"onboarding_status"?: string,"referral_code"?: string,"referred_by"?: string | null,"theme"?: string,"timezone"?: string | null,"updated_at"?: string,"user_id": string,"welcome_email_sent_at"?: string | null,"x_handle"?: string | null
                   }
                   Update: {
-                    "business_context"?: string | null,"created_at"?: string,"display_name"?: string | null,"focus"?: NonNullable<Json>,"last_seen_at"?: string | null,"onboarding_status"?: string,"referral_code"?: string,"referred_by"?: string | null,"theme"?: string,"timezone"?: string | null,"updated_at"?: string,"user_id"?: string,"welcome_email_sent_at"?: string | null,"x_handle"?: string | null
+                    "business_context"?: string | null,"closed_at"?: string | null,"created_at"?: string,"display_name"?: string | null,"focus"?: NonNullable<Json>,"last_seen_at"?: string | null,"onboarding_status"?: string,"referral_code"?: string,"referred_by"?: string | null,"theme"?: string,"timezone"?: string | null,"updated_at"?: string,"user_id"?: string,"welcome_email_sent_at"?: string | null,"x_handle"?: string | null
                   }
                   Relationships: [
                     
@@ -899,7 +899,17 @@ isOneToOne: false
             [_ in never]: never
           }
           Functions: {
-            "claim_jobs":
+            "account_by_email":
+{ Args: { "p_email": string }; Returns: {
+              "choose_password": boolean,"closed_at": string,"created_at": string,"created_here": boolean,"disabled": boolean,"email_confirmed": boolean,"has_profile": boolean,"user_id": string
+            }[]
+                           },
+"account_state":
+{ Args: { "p_user_id": string }; Returns: {
+              "closed_at": string,"has_profile": boolean,"is_admin_role": boolean
+            }[]
+                           },
+"claim_jobs":
 { Args: { "p_held_lenses"?: (string)[],"p_hold_background"?: boolean,"p_hold_paid"?: boolean,"p_lease_seconds"?: number,"p_limit"?: number,"p_max_running"?: number,"p_worker": string }; Returns: {
               "attempts": number,
 "background": boolean,
@@ -930,6 +940,9 @@ isOneToOne: false
         isOneToOne: false
         isSetofReturn: true
       } },
+"close_profile":
+{ Args: { "p_user_id": string }; Returns: undefined
+                           },
 "complete_job":
 { Args: { "p_id": string,"p_result"?: Json,"p_worker": string }; Returns: boolean
                            },
@@ -964,6 +977,9 @@ isOneToOne: false
 "jsonb_add_numbers":
 { Args: { "p_base": Json,"p_delta": Json }; Returns: Json
                            },
+"legacy_footprint":
+{ Args: { "p_user_id": string }; Returns: boolean
+                           },
 "new_referral_code":
 { Args: Record<PropertyKey, never>; Returns: string
                            },
@@ -972,6 +988,9 @@ isOneToOne: false
                            },
 "progress_upsert":
 { Args: { "p_progress": Json,"p_step": Json }; Returns: Json
+                           },
+"purge_rate_limits":
+{ Args: { "p_max_rows"?: number }; Returns: number
                            },
 "queue_overview":
 { Args: Record<PropertyKey, never>; Returns: {
@@ -984,8 +1003,14 @@ isOneToOne: false
 "record_observations":
 { Args: { "p_items": Json }; Returns: number
                            },
+"record_referral_visit":
+{ Args: { "p_bucket": string,"p_code": string,"p_limit": number,"p_window_seconds": number }; Returns: boolean
+                           },
 "refresh_post_metrics":
 { Args: { "p_post_ids": (string)[] }; Returns: undefined
+                           },
+"reopen_profile":
+{ Args: { "p_user_id": string }; Returns: boolean
                            },
 "run_update":
 { Args: { "p_cost"?: number,"p_run": string,"p_stats_add"?: Json,"p_stats_set"?: Json,"p_step"?: Json }; Returns: boolean

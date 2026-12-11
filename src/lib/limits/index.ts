@@ -1,6 +1,6 @@
 import "server-only";
 
-export { AUTH_LIMITS, buckets, clientIp, hashForBucket, ipLimitKey, normalizeIp, peekLimit, takeLimit } from "./rate";
+export { AUTH_LIMITS, UNKNOWN_IP, accountBucketNames, buckets, clientIp, hashForBucket, ipLimitKey, normalizeIp, peekLimit, purgeOldRateLimits, takeLimit } from "./rate";
 export type { AuthLimits, LimitResult, LimitRule } from "./rate";
 export {
   ALLOWANCE_KINDS,

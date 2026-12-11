@@ -12,13 +12,24 @@ export const PRIMARY_NAV = [
   { href: "/saved", label: "Saved", icon: Bookmark },
 ] as const;
 
-function isActive(pathname: string, href: string): boolean {
-  return pathname === href || pathname.startsWith(`${href}/`);
+function isActive(pathname: string | null, href: string): boolean {
+  return pathname !== null && (pathname === href || pathname.startsWith(`${href}/`));
 }
 
 /** Desktop: the four primary destinations in the top bar. */
 export function TopNav({ className }: { className?: string }) {
-  const pathname = usePathname();
+  return <TopNavLinks pathname={usePathname()} className={className} />;
+}
+
+/**
+ * The top bar's links before the current address is known (the static shell of pages whose
+ * address carries data, such as /research/[id]); the active link is marked once it streams in.
+ */
+export function TopNavFallback({ className }: { className?: string }) {
+  return <TopNavLinks pathname={null} className={className} />;
+}
+
+function TopNavLinks({ pathname, className }: { pathname: string | null; className?: string }) {
   return (
     <nav aria-label="Main" className={cn("hidden items-center gap-1 md:flex", className)}>
       {PRIMARY_NAV.map((item) => {
@@ -44,7 +55,15 @@ export function TopNav({ className }: { className?: string }) {
 
 /** Phones: a bottom tab bar with the same four destinations. */
 export function BottomTabs() {
-  const pathname = usePathname();
+  return <BottomTabLinks pathname={usePathname()} />;
+}
+
+/** The bottom tab bar before the current address is known (see TopNavFallback). */
+export function BottomTabsFallback() {
+  return <BottomTabLinks pathname={null} />;
+}
+
+function BottomTabLinks({ pathname }: { pathname: string | null }) {
   return (
     <nav
       aria-label="Main"

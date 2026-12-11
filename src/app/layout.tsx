@@ -1,5 +1,6 @@
 import type { Metadata, Viewport } from "next";
 import localFont from "next/font/local";
+import { env } from "@/lib/env";
 import "./globals.css";
 
 const inter = localFont({
@@ -11,26 +12,34 @@ const inter = localFont({
   fallback: ["ui-sans-serif", "system-ui", "-apple-system", "Segoe UI", "Roboto", "Helvetica Neue", "Arial", "sans-serif"],
 });
 
-const siteUrl = process.env.NEXT_PUBLIC_SITE_URL ?? "http://localhost:3000";
+const TITLE = "Legiit Intelligence — see what is genuinely working on social media";
+const DESCRIPTION =
+  "Legiit Intelligence researches X for you: posts that truly broke out, early signals, what audiences are asking for, and original ideas for what to create next — every claim shown with its evidence.";
 
-export const metadata: Metadata = {
-  metadataBase: new URL(siteUrl),
-  title: {
-    default: "Legiit Intelligence — see what is genuinely working on social media",
-    template: "%s · Legiit Intelligence",
-  },
-  description:
-    "Legiit Intelligence researches X for you: posts that truly broke out, early signals, what audiences are asking for, and original ideas for what to create next — every claim shown with its evidence.",
-  applicationName: "Legiit Intelligence",
-  openGraph: {
-    type: "website",
-    siteName: "Legiit Intelligence",
-    title: "Legiit Intelligence — see what is genuinely working on social media",
-    description:
-      "Research that separates real breakouts from big accounts doing their usual numbers. Evidence first, then ideas for what to create.",
-  },
-  twitter: { card: "summary_large_image" },
-};
+/**
+ * Site-wide metadata. Pages set their own title, description and canonical address; the share
+ * image comes from `opengraph-image.tsx` beside this file. Pages that are not for search engines
+ * (the signed-in product, shared links, sign-in screens) set `robots` themselves.
+ */
+export function generateMetadata(): Metadata {
+  return {
+    metadataBase: new URL(env.siteUrl()),
+    title: { default: TITLE, template: "%s · Legiit Intelligence" },
+    description: DESCRIPTION,
+    applicationName: "Legiit Intelligence",
+    robots: { index: true, follow: true },
+    formatDetection: { telephone: false, email: false, address: false },
+    openGraph: {
+      type: "website",
+      siteName: "Legiit Intelligence",
+      locale: "en_US",
+      title: TITLE,
+      description:
+        "Research that separates real breakouts from big accounts doing their usual numbers. Evidence first, then ideas for what to create.",
+    },
+    twitter: { card: "summary_large_image" },
+  };
+}
 
 export const viewport: Viewport = {
   width: "device-width",

@@ -1,8 +1,13 @@
 import "server-only";
-import { FatalError } from "@/lib/errors";
+import { finishSweep } from "@/lib/agents/sweep";
 import type { JobHandler } from "@/lib/jobs/types";
 
-/** Placeholder for "sweep.finish" jobs: the module that owns this job type replaces the body. */
-export const handle: JobHandler<"sweep.finish"> = async () => {
-  throw new FatalError("This job type is not available yet", { code: "handler_missing" });
+/**
+ * "sweep.finish": collection of a sweep is over (phase "writing"). Records related subjects and
+ * working queries, then queues one analysis job per lens (src/lib/agents/sweep.ts). Quietly does
+ * nothing for a run that is not a running sweep in that phase.
+ */
+export const handle: JobHandler<"sweep.finish"> = async (payload, ctx) => {
+  const now = new Date();
+  return finishSweep(payload.runId, ctx.policy, now);
 };

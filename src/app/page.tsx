@@ -1,16 +1,30 @@
-import { ProductMark } from "@/components/brand/LegiitLogo";
+import type { Metadata } from "next";
+import { Suspense } from "react";
+import { HomeClosing, HomeExamples, HomeExamplesSkeleton, HomeHero, HowItWorks, PlatformsBand, WhyTrust } from "@/components/marketing/Home";
+import { MarketingShell } from "@/components/marketing/MarketingShell";
 
-/** Temporary landing page; replaced by the full public homepage. */
-export default function Home() {
+export const metadata: Metadata = {
+  title: { absolute: "Legiit Intelligence — see what is genuinely working on social media" },
+  description:
+    "We find the posts in your subject that did far better than their creator's usual results, measure them, and show you the ideas, hooks and formats behind them, with every claim linked to its posts.",
+  alternates: { canonical: "/" },
+};
+
+/**
+ * The public home page. Everything is prerendered except the examples, which come from the
+ * library's cache (refreshed every few hours) and stream in behind a skeleton of the same shape.
+ */
+export default function HomePage() {
   return (
-    <main className="page-x mx-auto flex w-full max-w-page flex-1 flex-col justify-center py-24">
-      <ProductMark size="lg" />
-      <h1 className="mt-10 max-w-3xl text-headline text-fg sm:text-display">
-        See what is <span className="text-brand-gradient">genuinely working</span> on social media.
-      </h1>
-      <p className="mt-6 max-w-2xl text-lead text-muted">
-        Research that separates real breakouts from big accounts doing their usual numbers, with the evidence shown for every claim.
-      </p>
-    </main>
+    <MarketingShell>
+      <HomeHero />
+      <Suspense fallback={<HomeExamplesSkeleton />}>
+        <HomeExamples />
+      </Suspense>
+      <HowItWorks />
+      <WhyTrust />
+      <PlatformsBand />
+      <HomeClosing />
+    </MarketingShell>
   );
 }

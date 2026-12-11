@@ -31,6 +31,10 @@ export const DepthSchema = z.object({
    * (Searches often return a post without its view count; a post is never judged on a missing number.)
    */
   metricChecks: int(0, 60).default(8),
+  /** Featured proven examples read a second time to confirm their numbers (about $0.03 each). */
+  confirmReads: int(0, 40).default(12),
+  /** Follower-count lookups for the creators of featured posts (about $0.03 each). */
+  followerLookups: int(0, 40).default(12),
 });
 export type Depth = z.infer<typeof DepthSchema>;
 
@@ -229,10 +233,10 @@ const BALANCED: Policy = {
   },
   research: {
     defaultDepth: "standard",
-    quick: { maxRounds: 1, firstRoundAngles: 2, refinementAngles: 1, maxTurnsPerSearch: 3, postsPerSearch: 12, baselineChecks: 2, metricChecks: 6 },
-    standard: { maxRounds: 3, firstRoundAngles: 3, refinementAngles: 2, maxTurnsPerSearch: 4, postsPerSearch: 15, baselineChecks: 5, metricChecks: 12 },
-    deep: { maxRounds: 4, firstRoundAngles: 5, refinementAngles: 3, maxTurnsPerSearch: 6, postsPerSearch: 20, baselineChecks: 10, metricChecks: 24 },
-    background: { maxRounds: 2, firstRoundAngles: 3, refinementAngles: 1, maxTurnsPerSearch: 3, postsPerSearch: 12, baselineChecks: 3, metricChecks: 8 },
+    quick: { maxRounds: 1, firstRoundAngles: 2, refinementAngles: 1, maxTurnsPerSearch: 3, postsPerSearch: 12, baselineChecks: 2, metricChecks: 6, confirmReads: 8, followerLookups: 6 },
+    standard: { maxRounds: 3, firstRoundAngles: 3, refinementAngles: 2, maxTurnsPerSearch: 4, postsPerSearch: 15, baselineChecks: 5, metricChecks: 12, confirmReads: 12, followerLookups: 12 },
+    deep: { maxRounds: 4, firstRoundAngles: 5, refinementAngles: 3, maxTurnsPerSearch: 6, postsPerSearch: 20, baselineChecks: 10, metricChecks: 24, confirmReads: 17, followerLookups: 18 },
+    background: { maxRounds: 2, firstRoundAngles: 3, refinementAngles: 1, maxTurnsPerSearch: 3, postsPerSearch: 12, baselineChecks: 3, metricChecks: 8, confirmReads: 8, followerLookups: 8 },
   },
   sources: {
     requireCitations: true,
@@ -293,10 +297,10 @@ const DEEP: Policy = {
   preset: "deep",
   research: {
     defaultDepth: "deep",
-    quick: { maxRounds: 2, firstRoundAngles: 3, refinementAngles: 2, maxTurnsPerSearch: 4, postsPerSearch: 15, baselineChecks: 4, metricChecks: 8 },
-    standard: { maxRounds: 4, firstRoundAngles: 4, refinementAngles: 3, maxTurnsPerSearch: 6, postsPerSearch: 20, baselineChecks: 8, metricChecks: 18 },
-    deep: { maxRounds: 5, firstRoundAngles: 6, refinementAngles: 4, maxTurnsPerSearch: 8, postsPerSearch: 25, baselineChecks: 15, metricChecks: 36 },
-    background: { maxRounds: 3, firstRoundAngles: 4, refinementAngles: 2, maxTurnsPerSearch: 5, postsPerSearch: 15, baselineChecks: 6, metricChecks: 12 },
+    quick: { maxRounds: 2, firstRoundAngles: 3, refinementAngles: 2, maxTurnsPerSearch: 4, postsPerSearch: 15, baselineChecks: 4, metricChecks: 8, confirmReads: 10, followerLookups: 8 },
+    standard: { maxRounds: 4, firstRoundAngles: 4, refinementAngles: 3, maxTurnsPerSearch: 6, postsPerSearch: 20, baselineChecks: 8, metricChecks: 18, confirmReads: 15, followerLookups: 15 },
+    deep: { maxRounds: 5, firstRoundAngles: 6, refinementAngles: 4, maxTurnsPerSearch: 8, postsPerSearch: 25, baselineChecks: 15, metricChecks: 36, confirmReads: 20, followerLookups: 22 },
+    background: { maxRounds: 3, firstRoundAngles: 4, refinementAngles: 2, maxTurnsPerSearch: 5, postsPerSearch: 15, baselineChecks: 6, metricChecks: 12, confirmReads: 10, followerLookups: 10 },
   },
   sources: { ...BALANCED.sources, targetExamples: 10, targetIndependentCreators: 6, patternMinCreators: 3 },
   collection: { lookbackDays: 21, maxPostsPerRun: 800 },
@@ -311,7 +315,7 @@ const GROWTH: Policy = {
   preset: "growth",
   research: {
     ...BALANCED.research,
-    background: { maxRounds: 2, firstRoundAngles: 5, refinementAngles: 2, maxTurnsPerSearch: 4, postsPerSearch: 25, baselineChecks: 6, metricChecks: 16 },
+    background: { maxRounds: 2, firstRoundAngles: 5, refinementAngles: 2, maxTurnsPerSearch: 4, postsPerSearch: 25, baselineChecks: 6, metricChecks: 16, confirmReads: 8, followerLookups: 8 },
   },
   collection: { lookbackDays: 14, maxPostsPerRun: 1000 },
   background: { topicsPerCycle: 8, cycleMinutes: 30, maxConcurrentSweeps: 4, minDemand: 0 },

@@ -1,9 +1,9 @@
 import Link from "next/link";
-import type { ReactNode } from "react";
+import { Suspense, type ReactNode } from "react";
 import { ProductMark } from "@/components/brand/LegiitLogo";
 import { ButtonLink } from "@/components/ui/Button";
 import { cn } from "@/lib/ui/cn";
-import { BottomTabs, TopNav } from "./AppNav";
+import { BottomTabs, BottomTabsFallback, TopNav, TopNavFallback } from "./AppNav";
 
 /**
  * The signed-in product frame: a slim top bar on desktop, a bottom tab bar on phones.
@@ -23,7 +23,10 @@ export function AppFrame({ account, children }: { account: ReactNode; children: 
           <Link href="/today" aria-label="Legiit Intelligence — Today" className="shrink-0 rounded-sm">
             <ProductMark />
           </Link>
-          <TopNav className="ml-2" />
+          {/* The current address is request data on some pages: the links render at once, the active one streams in. */}
+          <Suspense fallback={<TopNavFallback className="ml-2" />}>
+            <TopNav className="ml-2" />
+          </Suspense>
           <div className="ml-auto flex items-center gap-3">
             <ButtonLink href="/research" variant="primary" size="sm" className="hidden sm:inline-flex">
               New research
@@ -35,7 +38,9 @@ export function AppFrame({ account, children }: { account: ReactNode; children: 
       <div id="main" className="flex flex-1 flex-col pb-20 md:pb-0">
         {children}
       </div>
-      <BottomTabs />
+      <Suspense fallback={<BottomTabsFallback />}>
+        <BottomTabs />
+      </Suspense>
     </div>
   );
 }

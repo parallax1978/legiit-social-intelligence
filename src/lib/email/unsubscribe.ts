@@ -60,7 +60,7 @@ export function verifyUnsubscribeToken(token: unknown): UnsubscribeClaim | null 
 
 /** The address behind "Unsubscribe" in an email, and in its List-Unsubscribe header. */
 export function unsubscribeUrl(userId: string, category: UnsubscribeCategory): string {
-  return `${env.siteUrl()}/email/unsubscribe?token=${signUnsubscribeToken(userId, category)}`;
+  return `${env.linkSiteUrl()}/email/unsubscribe?token=${signUnsubscribeToken(userId, category)}`;
 }
 
 function patchFor(category: UnsubscribeCategory): TablesUpdate<"email_preferences"> {

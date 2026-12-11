@@ -37,18 +37,6 @@ export async function GET(request: NextRequest) {
 export async function POST(request: NextRequest) {
   const ip = clientIp(request.headers);
   let token = request.nextUrl.searchParams.get("token") ?? "";
-
-  // Per visitor address. Generous on purpose: one-click requests arrive from the mail provider's
-  // servers, which act for many customers at once.
-  try {
-    const limit = await takeLimit(buckets.unsubscribeIp(ip), AUTH_LIMITS.unsubscribePerIp);
-    if (!limit.allowed) {
-      return plain("Too many requests. Please try again in a few minutes.", 429, { "Retry-After": String(limit.retryAfterSeconds) });
-    }
-  } catch {
-    return plain("We could not process that just now. Please try again in a moment.", 503);
-  }
-
   if (token === "") {
     // A form on our own preferences page may send the token in the body instead.
     try {
@@ -59,8 +47,21 @@ export async function POST(request: NextRequest) {
     }
   }
 
+  // The signed token is checked first: a valid one-click unsubscribe is never refused for load,
+  // because mail providers post them from a few shared addresses (finding 9). Only requests with
+  // a token that is not valid count against the visitor's address.
   const claim = readClaim(token);
-  if (!claim) return plain("This unsubscribe link is not valid.", 400);
+  if (!claim) {
+    try {
+      const limit = await takeLimit(buckets.unsubscribeInvalidIp(ip), AUTH_LIMITS.unsubscribeInvalidPerIp);
+      if (!limit.allowed) {
+        return plain("Too many requests. Please try again in a few minutes.", 429, { "Retry-After": String(limit.retryAfterSeconds) });
+      }
+    } catch {
+      return plain("We could not process that just now. Please try again in a moment.", 503);
+    }
+    return plain("This unsubscribe link is not valid.", 400);
+  }
 
   const saved = await applyUnsubscribe(claim);
   if (!saved) return plain("We could not save that just now. Please try again in a moment.", 503);

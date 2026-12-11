@@ -2,11 +2,11 @@ import "server-only";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { z } from "zod";
 import { audit } from "@/lib/events";
-import { buckets, takeLimit, type LimitResult } from "@/lib/limits/rate";
+import { AUTH_LIMITS, buckets, clientIp, takeLimit, type LimitResult } from "@/lib/limits/rate";
 import { getPolicy } from "@/lib/settings/store";
 import { svc, unwrapOne, unwrapRows } from "@/lib/supabase/service";
 import type { Actor } from "./actor";
-import { getAccount, type AccountInfo } from "./admin";
+import { lookupAccount, type AccountInfo } from "./admin";
 import { ApiError } from "./errors";
 
 /**
@@ -130,7 +130,7 @@ export type CreateApiKeyInput = z.input<typeof createSchema>;
 
 export type CreateApiKeyResult =
   | { ok: true; /** The full key. Shown once: it cannot be recovered later. */ key: string; apiKey: ApiKeySummary }
-  | { ok: false; code: "invalid" | "forbidden" | "email_unverified" | "limit_reached"; message: string; fieldErrors?: Record<string, string> };
+  | { ok: false; code: "invalid" | "forbidden" | "email_unverified" | "limit_reached" | "rate_limited" | "unavailable"; message: string; fieldErrors?: Record<string, string> };
 
 function isLive(row: { revoked_at: string | null; expires_at: string | null }): boolean {
   return row.revoked_at === null && (row.expires_at === null || Date.parse(row.expires_at) > Date.now());
@@ -157,6 +157,18 @@ export async function createApiKey(actor: Actor, input: unknown): Promise<Create
       if (!(field in fieldErrors)) fieldErrors[field] = issue.message;
     }
     return { ok: false, code: "invalid", message: "Please check the highlighted fields.", fieldErrors };
+  }
+
+  // Each new key used to start a fresh request counter; requests are now counted per account,
+  // and creating keys is limited as well (finding 10).
+  let created: LimitResult;
+  try {
+    created = await takeLimit(buckets.apiKeyCreate(actor.userId), AUTH_LIMITS.apiKeyCreatePerUser);
+  } catch {
+    return { ok: false, code: "unavailable", message: "We could not create a key just now. Please try again in a moment." };
+  }
+  if (!created.allowed) {
+    return { ok: false, code: "rate_limited", message: "You have created a lot of keys in the last hour. Please try again later." };
   }
 
   const limitMessage = `You already have ${MAX_LIVE_API_KEYS} active keys. Revoke one you no longer use, then try again.`;
@@ -235,10 +247,16 @@ function presentedKey(headers: Headers): string | null {
 const ACCOUNT_CACHE_MS = 60_000;
 const accountCache = new Map<string, { at: number; account: AccountInfo | null }>();
 
+/**
+ * The key's account, cached for a minute. Null: the account does not exist. Throws when the auth
+ * server could not answer: that is never cached, and never answered as "key not valid".
+ */
 async function accountOf(userId: string): Promise<AccountInfo | null> {
   const cached = accountCache.get(userId);
   if (cached && Date.now() - cached.at < ACCOUNT_CACHE_MS) return cached.account;
-  const account = await getAccount(userId);
+  const result = await lookupAccount(userId);
+  if (result.status === "error") throw new Error("account lookup failed");
+  const account = result.status === "found" ? result.account : null;
   if (accountCache.size > 5000) accountCache.clear();
   accountCache.set(userId, { at: Date.now(), account });
   return account;
@@ -258,7 +276,9 @@ const INVALID_KEY = "That API key is not valid. Check that you copied the whole 
  * Authenticate an API request and require a scope.
  *
  * Throws `ApiError`: 401 (missing, unknown, revoked or expired key), 403 (the key lacks `scope`),
- * 429 (more than the allowed requests per minute for this key), 503 (the check itself failed).
+ * 429 (more than the allowed requests per minute for the key's ACCOUNT, all its keys together, or
+ * too many keys that do not work from one address), 503 (the check itself failed, including when
+ * the auth server could not say whether the account exists; that answer is never cached).
  * The returned Actor reads through the service client, so every data function must filter by
  * `actor.userId`; it is never an operator, whatever the account's role.
  */
@@ -268,32 +288,53 @@ export async function actorFromApiKey(request: Request, scope: ApiKeyScope): Pro
   if (!isApiKeyFormat(key)) throw ApiError.unauthorized(INVALID_KEY);
 
   const busy = () => new ApiError(503, "unavailable", "We could not check your API key just now. Please try again in a moment.");
+  const ip = clientIp(request.headers);
+  /** A key that does not work: counted per visitor address, so guessing keys is limited too. */
+  const refuse = async (error: ApiError): Promise<never> => {
+    let failures: LimitResult;
+    try {
+      failures = await takeLimit(buckets.apiBadKeyIp(ip), AUTH_LIMITS.apiBadKeyPerIp);
+    } catch {
+      throw busy();
+    }
+    if (!failures.allowed) {
+      throw ApiError.rateLimited(failures.retryAfterSeconds, `Too many requests with keys that do not work. Please try again in ${failures.retryAfterSeconds} seconds.`);
+    }
+    throw error;
+  };
+
   const db = svc();
   const hash = hashApiKey(key);
   const found = await db.from("api_keys").select("id, user_id, key_hash, scopes, expires_at, revoked_at, last_used_at").eq("key_hash", hash).maybeSingle();
   if (found.error) throw busy();
   const row = found.data;
-  if (!row || !sameHash(row.key_hash, hash)) throw ApiError.unauthorized(INVALID_KEY);
-  if (row.revoked_at) throw ApiError.unauthorized("This API key has been revoked. Create a new one in the app.");
-  if (row.expires_at && Date.parse(row.expires_at) <= Date.now()) throw ApiError.unauthorized("This API key has expired. Create a new one in the app.");
+  if (!row || !sameHash(row.key_hash, hash)) return refuse(ApiError.unauthorized(INVALID_KEY));
+  if (row.revoked_at) return refuse(ApiError.unauthorized("This API key has been revoked. Create a new one in the app."));
+  if (row.expires_at && Date.parse(row.expires_at) <= Date.now()) return refuse(ApiError.unauthorized("This API key has expired. Create a new one in the app."));
 
+  // Counted per account, whichever of its keys is used (finding 10).
   let limit: LimitResult;
   try {
     const policy = await getPolicy();
-    limit = await takeLimit(buckets.apiKey(row.id), { limit: policy.usage.apiRequestsPerMinute, windowSeconds: 60 });
+    limit = await takeLimit(buckets.apiAccount(row.user_id), { limit: policy.usage.apiRequestsPerMinute, windowSeconds: 60 });
   } catch {
     throw busy();
   }
   if (!limit.allowed) {
-    throw ApiError.rateLimited(limit.retryAfterSeconds, `This key can make ${limit.limit} requests a minute. Please try again in ${limit.retryAfterSeconds} seconds.`);
+    throw ApiError.rateLimited(limit.retryAfterSeconds, `Your account can make ${limit.limit} API requests a minute. Please try again in ${limit.retryAfterSeconds} seconds.`);
   }
 
   if (!row.scopes.includes(scope)) {
     throw ApiError.forbidden(`This API key does not have the “${scope}” permission. Create a key that includes it.`);
   }
 
-  const account = await accountOf(row.user_id);
-  if (!account || account.disabled) throw ApiError.unauthorized(INVALID_KEY);
+  let account: AccountInfo | null;
+  try {
+    account = await accountOf(row.user_id);
+  } catch {
+    throw busy();
+  }
+  if (!account || account.disabled) return refuse(ApiError.unauthorized(INVALID_KEY));
 
   if (!row.last_used_at || Date.now() - Date.parse(row.last_used_at) > 60_000) {
     await db.from("api_keys").update({ last_used_at: new Date().toISOString() }).eq("id", row.id);

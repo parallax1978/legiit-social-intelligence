@@ -1,34 +1,28 @@
 import { createServerClient } from "@supabase/ssr";
 import { NextResponse, type NextFetchEvent, type NextRequest } from "next/server";
+import { REFERRAL_COOKIE, REFERRAL_COOKIE_MAX_AGE_SECONDS, normalizeReferralCode, proxyApplies, recordReferralVisit } from "@/lib/auth/proxy-helpers";
 import { REQUEST_PATH_HEADER } from "@/lib/auth/redirects";
+import { isSessionCookieName, sessionCookieOptions, sessionWrites, watchAuthCalls } from "@/lib/auth/session-cookie";
 import { env } from "@/lib/env";
-import { clientIp } from "@/lib/limits/rate";
-import { REFERRAL_COOKIE, REFERRAL_COOKIE_MAX_AGE_SECONDS, normalizeReferralCode, recordReferralVisit } from "@/lib/referrals/record";
+import { clientIp } from "@/lib/limits/ip";
 import type { Database } from "@/lib/supabase/database.types";
-import { isSessionCookieName, sessionCookieOptions } from "@/lib/supabase/server";
 
 /**
  * Runs before every page request. It does three small things and nothing else:
  *
  * 1. keeps the session cookie fresh, so pages (which cannot write cookies while rendering) always
- *    see a valid session;
+ *    see a valid session; a session is never removed because the auth server was busy (429) or
+ *    failing (5xx) at that moment;
  * 2. tells the page which path was asked for, so a signed-out visitor can be sent back after signing in;
  * 3. remembers a referral code (`?ref=CODE`) in a cookie and counts the visit in the background.
  *
  * It never decides who may see a page: pages, server actions and route handlers do that themselves
  * (`requireActor()` and friends). It must never fail a request, so every step is allowed to fail quietly.
+ *
+ * Nothing it imports may carry `import "server-only"` (docs/notes/NEXT_CONVENTIONS.md, section 2).
  */
 
-/** Requests that never need a session: Next internals, machine endpoints with their own credentials, files. */
-const SKIPPED_PREFIXES = ["/_next", "/api/cron", "/api/worker", "/api/v1", "/api/mcp"];
 const MAX_PATH_LENGTH = 2048;
-/** A refresh that hangs must not hang the whole site. */
-const AUTH_TIMEOUT_MS = 5000;
-
-function isSkipped(pathname: string): boolean {
-  if (SKIPPED_PREFIXES.some((prefix) => pathname === prefix || pathname.startsWith(`${prefix}/`))) return true;
-  return pathname.slice(pathname.lastIndexOf("/") + 1).includes(".");
-}
 
 /** The path and query the visitor asked for, without the router's own parameter. */
 function requestedPath(request: NextRequest): string {
@@ -52,7 +46,8 @@ function isPageView(request: NextRequest): boolean {
 }
 
 export async function proxy(request: NextRequest, event: NextFetchEvent): Promise<NextResponse> {
-  if (isSkipped(request.nextUrl.pathname)) return NextResponse.next();
+  // The same rule as `config.matcher` below, for requests that reach the proxy another way.
+  if (!proxyApplies(request.nextUrl.pathname)) return NextResponse.next();
 
   const requested = requestedPath(request);
   // Always set (and so always overwrite) the header: a value sent by the browser is never passed on.
@@ -65,24 +60,26 @@ export async function proxy(request: NextRequest, event: NextFetchEvent): Promis
 
   try {
     if (request.cookies.getAll().some((cookie) => isSessionCookieName(cookie.name))) {
+      const authCalls = watchAuthCalls();
       const supabase = createServerClient<Database, "intel">(env.supabaseUrl(), env.supabaseAnonKey(), {
         db: { schema: "intel" },
         cookieOptions: sessionCookieOptions(),
-        global: {
-          fetch: (input, init) => fetch(input, { ...init, signal: init?.signal ?? AbortSignal.timeout(AUTH_TIMEOUT_MS) }),
-        },
+        global: { fetch: authCalls.fetch },
         cookies: {
           getAll() {
             return request.cookies.getAll();
           },
           setAll(cookiesToSet, headers) {
+            // A busy (429) or failing (5xx) auth server is not a reason to drop the session.
+            const writes = sessionWrites(cookiesToSet, authCalls.troubled());
+            if (writes.length === 0) return;
             // The refreshed session must reach both the page being rendered now and the browser.
-            for (const { name, value } of cookiesToSet) {
+            for (const { name, value } of writes) {
               if (value === "") request.cookies.delete(name);
               else request.cookies.set(name, value);
             }
             response = forward();
-            for (const { name, value, options } of cookiesToSet) response.cookies.set(name, value, options);
+            for (const { name, value, options } of writes) response.cookies.set(name, value, options);
             for (const [key, value] of Object.entries(headers)) response.headers.set(key, value);
           },
         },
@@ -106,7 +103,7 @@ export async function proxy(request: NextRequest, event: NextFetchEvent): Promis
       });
       if (isPageView(request)) {
         // Counted after the response has been sent; limited per visitor address inside.
-        event.waitUntil(recordReferralVisit(code, clientIp(request.headers)).catch(() => undefined));
+        event.waitUntil(recordReferralVisit(code, clientIp(request.headers, env.onVercel())).then(() => undefined));
       }
     }
   } catch {
@@ -117,6 +114,8 @@ export async function proxy(request: NextRequest, event: NextFetchEvent): Promis
 }
 
 export const config = {
-  // Everything except static assets, files, and the endpoints that authenticate with their own secret or API key.
-  matcher: ["/((?!_next/static|_next/image|api/cron|api/worker|api/v1|api/mcp|favicon.ico|sitemap.xml|robots.txt|.*\\..*).*)"],
+  // Every path except Next internals, the endpoints that authenticate with their own secret or API
+  // key (whole path segments only), and files (a dot in the last segment). `proxyApplies` in
+  // src/lib/auth/proxy-helpers.ts is the same rule; tests/unit/auth-security.test.ts compares them.
+  matcher: ["/((?!(?:_next|api/cron|api/worker|api/v1|api/mcp)(?:/|$))(?!(?:.*/)?[^/]*\\.[^/]*$).*)"],
 };

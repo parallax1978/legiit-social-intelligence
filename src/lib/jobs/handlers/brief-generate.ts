@@ -1,8 +1,9 @@
 import "server-only";
-import { FatalError } from "@/lib/errors";
+import { writeBriefFor } from "@/lib/agents/briefing";
 import type { JobHandler } from "@/lib/jobs/types";
 
-/** Placeholder for "brief.generate" jobs: the module that owns this job type replaces the body. */
-export const handle: JobHandler<"brief.generate"> = async () => {
-  throw new FatalError("This job type is not available yet", { code: "handler_missing" });
+/** "brief.generate": write one customer's daily brief. The result holds counts only. */
+export const handle: JobHandler<"brief.generate"> = async (payload, ctx) => {
+  const now = new Date();
+  return writeBriefFor(payload.userId, payload.date, { policy: ctx.policy, now, jobId: ctx.job.id, signal: ctx.signal });
 };

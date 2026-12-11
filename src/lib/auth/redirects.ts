@@ -9,7 +9,13 @@ export const DEFAULT_SIGNED_IN_PATH = "/today";
 /** First-run onboarding for a brand-new account. */
 export const WELCOME_PATH = "/welcome";
 export const LOGIN_PATH = "/login";
+export const SIGNUP_PATH = "/signup";
+export const FORGOT_PASSWORD_PATH = "/forgot-password";
+/** After sign-up and resend: what to do next, and "send it again". */
+export const CHECK_EMAIL_PATH = "/check-email";
+/** Choose a password after following an emailed link (new account, unconfirmed account, recovery). */
 export const RESET_PASSWORD_PATH = "/reset-password";
+export const EMAIL_PREFERENCES_PATH = "/email/preferences";
 
 /**
  * Request header set by `src/proxy.ts` with the path (and query) the visitor asked for, so that
@@ -18,12 +24,35 @@ export const RESET_PASSWORD_PATH = "/reset-password";
 export const REQUEST_PATH_HEADER = "x-li-path";
 
 /** `?notice=` values the sign-in page explains to the visitor. */
-export type LoginNotice = "link_expired" | "confirm_email" | "signed_out" | "password_updated" | "account_deleted";
+export type LoginNotice =
+  | "link_expired"
+  | "confirm_email"
+  | "signed_out"
+  | "password_updated"
+  | "account_deleted"
+  | "account_closed"
+  | "choose_password";
+
+export const LOGIN_NOTICES: readonly LoginNotice[] = [
+  "link_expired",
+  "confirm_email",
+  "signed_out",
+  "password_updated",
+  "account_deleted",
+  "account_closed",
+  "choose_password",
+];
+
+/** A `?notice=` value from the address bar, or null when it is not one the sign-in page knows. */
+export function readLoginNotice(value: unknown): LoginNotice | null {
+  return typeof value === "string" && (LOGIN_NOTICES as readonly string[]).includes(value) ? (value as LoginNotice) : null;
+}
 
 const MAX_LENGTH = 2048;
+const MAX_DECODE_ROUNDS = 4;
 const PROBE_ORIGIN = "https://next.invalid";
 /** Never a destination after signing in: auth entry pages (loops) and endpoints that act on a GET. */
-const BLOCKED_PREFIXES = ["/login", "/signup", "/forgot-password", "/auth", "/api", "/_next", "/email/unsubscribe"];
+const BLOCKED_PREFIXES = ["/login", "/signup", "/forgot-password", "/check-email", "/reset-password", "/auth", "/api", "/_next", "/email/unsubscribe"];
 
 function hasControlCharacter(value: string): boolean {
   for (let i = 0; i < value.length; i += 1) {
@@ -55,7 +84,8 @@ function isSameOriginPath(value: string): URL | null {
 }
 
 function isBlocked(pathname: string): boolean {
-  const lower = pathname.toLowerCase();
+  // Also blocks "/auth;x" style variants and a trailing dot or slash that some routers ignore.
+  const lower = pathname.toLowerCase().replace(/[;.]+(?=\/|$)/g, "");
   return BLOCKED_PREFIXES.some((prefix) => lower === prefix || lower.startsWith(`${prefix}/`));
 }
 
@@ -72,21 +102,31 @@ export function safeNextPath(value: unknown, fallback: string = DEFAULT_SIGNED_I
   const url = isSameOriginPath(value);
   if (!url) return fallback;
 
-  // The same rules must hold after decoding, in case anything downstream decodes before redirecting.
-  let current = value;
-  for (let round = 0; round < 3; round += 1) {
+  if (isBlocked(url.pathname)) return fallback;
+
+  // The same rules must hold after decoding, in case anything downstream decodes before routing or
+  // redirecting: Next's router also matches the decoded path, so "/%61uth/confirm" is "/auth/confirm".
+  // Only the path is decoded: the query and fragment cannot change where the browser goes.
+  let current = value.split(/[?#]/, 1)[0] ?? "";
+  let settled = false;
+  for (let round = 0; round < MAX_DECODE_ROUNDS; round += 1) {
     let decoded: string;
     try {
       decoded = decodeURIComponent(current);
     } catch {
       return fallback;
     }
-    if (decoded === current) break;
-    if (!isSameOriginPath(decoded)) return fallback;
+    if (decoded === current) {
+      settled = true;
+      break;
+    }
+    const decodedUrl = isSameOriginPath(decoded);
+    if (!decodedUrl || isBlocked(decodedUrl.pathname)) return fallback;
     current = decoded;
   }
+  // Still changing after several rounds of decoding: refuse rather than guess what it becomes.
+  if (!settled) return fallback;
 
-  if (isBlocked(url.pathname)) return fallback;
   return `${url.pathname}${url.search}${url.hash}`;
 }
 

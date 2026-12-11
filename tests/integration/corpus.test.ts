@@ -499,6 +499,9 @@ describe("ingestion gate", () => {
     const looks = await observationsOf(ids.a);
     expect(looks[looks.length - 1].flags).toContain("author_mismatch");
     expect((await getPosts([ids.a]))[0]).toMatchObject({ handle: handle.a, url: cA.url });
+    // A reading under another author never changes the post's numbers or confirms them.
+    expect(looks[looks.length - 1].flags).toContain("rejected");
+    expect((await postRow(ids.a)).views).not.toBe(330);
   });
 
   it("brings back a post that had become unavailable when it is seen again", async () => {

@@ -35,7 +35,7 @@ export type JobPayloads = {
   /** Send one email. */
   "email.send": { template: string; userId: string | null; to: string | null; data: Record<string, unknown> };
   /** Turn what a customer said they care about into topics they follow. */
-  "topics.resolve": { userId: string; text: string };
+  "topics.resolve": { userId: string; text: string; source?: "onboarding" | "add_topic" };
   /** Build a creator report. */
   "creator.report": { reportId: string };
 };

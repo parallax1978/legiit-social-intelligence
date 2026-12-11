@@ -1,8 +1,10 @@
 import "server-only";
-import { FatalError } from "@/lib/errors";
+import { runAgentTick } from "@/lib/agents/system";
 import type { JobHandler } from "@/lib/jobs/types";
 
-/** Placeholder for "agent.tick" jobs: the module that owns this job type replaces the body. */
-export const handle: JobHandler<"agent.tick"> = async () => {
-  throw new FatalError("This job type is not available yet", { code: "handler_missing" });
+/** "agent.tick": one system agent's scheduled tick (src/lib/agents/system). */
+export const handle: JobHandler<"agent.tick"> = async (payload, ctx) => {
+  const now = new Date();
+  const outcome = await runAgentTick(payload.agent, { policy: ctx.policy, now, job: ctx.job, signal: ctx.signal });
+  return { agent: outcome.agent, status: outcome.status, summary: outcome.summary, costUsd: outcome.costUsd ?? 0 };
 };

@@ -6,7 +6,10 @@ import type { Actor } from "./actor";
 
 /**
  * The customer's profile (intel.profiles) and email preferences (intel.email_preferences).
- * Both rows are created lazily the first time they are needed; there is no trigger on auth.users.
+ * Sign-up creates both rows; an account that existed before this product gets them on its first
+ * sign-in here (after the sign-up checks in flows.ts). There is no trigger on auth.users.
+ * Customers cannot write these tables with their own token (supabase/migrations/0010): every
+ * change goes through `updateProfile`, which validates it first.
  */
 
 export type Profile = Tables<"profiles">;
@@ -69,12 +72,14 @@ export type UpdateProfileResult =
   | { ok: true; profile: Profile }
   | { ok: false; code: "invalid" | "forbidden"; message: string; fieldErrors?: Record<string, string> };
 
-async function insertProfile(db: Db, userId: string): Promise<Profile> {
+async function insertProfile(db: Db, userId: string, displayName: string | null): Promise<Profile> {
   const referral = unwrap(await db.from("referrals").select("referrer_user_id").eq("referred_user_id", userId).maybeSingle(), "load referral");
   const referredBy = referral && referral.referrer_user_id !== userId ? referral.referrer_user_id : null;
   // Two attempts: the generated referral code is unique, and a clash (one in billions) just needs a second draw.
   for (let attempt = 0; attempt < 2; attempt += 1) {
-    const { error } = await db.from("profiles").upsert({ user_id: userId, referred_by: referredBy }, { onConflict: "user_id", ignoreDuplicates: true });
+    const { error } = await db
+      .from("profiles")
+      .upsert({ user_id: userId, referred_by: referredBy, display_name: displayName }, { onConflict: "user_id", ignoreDuplicates: true });
     if (!error) break;
     if (error.code !== "23505" || attempt === 1) unwrap({ data: null, error }, "create profile");
   }
@@ -86,7 +91,7 @@ async function insertProfile(db: Db, userId: string): Promise<Profile> {
  * server (sign-up happens before there is a session, so there is no Actor yet). Never overwrites
  * an existing row. Internal to the accounts layer: everything else calls `ensureProfile(actor)`.
  */
-export async function ensureProfileForAccount(userId: string): Promise<Profile> {
+export async function ensureProfileForAccount(userId: string, opts: { displayName?: string | null } = {}): Promise<Profile> {
   const db = svc();
   const [profileResult, preferencesResult] = await Promise.all([
     db.from("profiles").select("*").eq("user_id", userId).maybeSingle(),
@@ -94,11 +99,19 @@ export async function ensureProfileForAccount(userId: string): Promise<Profile> 
   ]);
   const existing = unwrap(profileResult, "load profile");
   const hasPreferences = unwrap(preferencesResult, "load email preferences") !== null;
-  const profile = existing ?? (await insertProfile(db, userId));
+  const profile = existing ?? (await insertProfile(db, userId, opts.displayName ?? null));
   if (!hasPreferences) {
     unwrap(await db.from("email_preferences").upsert({ user_id: userId }, { onConflict: "user_id", ignoreDuplicates: true }), "create email preferences");
   }
   return profile;
+}
+
+/**
+ * The first name given at sign-up, for an account that has not been confirmed yet. Every new
+ * sign-up for the same unconfirmed address replaces it (the person who confirms decides).
+ */
+export async function setSignUpName(userId: string, displayName: string | null): Promise<void> {
+  unwrap(await svc().from("profiles").update({ display_name: displayName }).eq("user_id", userId), "save first name");
 }
 
 /** The customer's profile, created on first use together with their email preferences. Idempotent. */

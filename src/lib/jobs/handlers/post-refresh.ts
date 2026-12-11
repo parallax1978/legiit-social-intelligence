@@ -1,8 +1,9 @@
 import "server-only";
-import { FatalError } from "@/lib/errors";
+import { refreshPosts } from "@/lib/agents/refresh";
 import type { JobHandler } from "@/lib/jobs/types";
 
-/** Placeholder for "post.refresh" jobs: the module that owns this job type replaces the body. */
-export const handle: JobHandler<"post.refresh"> = async () => {
-  throw new FatalError("This job type is not available yet", { code: "handler_missing" });
+/** "post.refresh": read specific library posts again so growth is measured from real observations. */
+export const handle: JobHandler<"post.refresh"> = async (payload, ctx) => {
+  const now = new Date();
+  return refreshPosts(payload.postIds, { policy: ctx.policy, now, jobId: ctx.job.id, signal: ctx.signal });
 };

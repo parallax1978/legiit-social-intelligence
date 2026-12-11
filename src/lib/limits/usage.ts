@@ -103,12 +103,14 @@ export async function checkAllowance(actor: Actor, kind: AllowanceKind): Promise
   const limit = await dailyLimit(actor, kind);
   if (limit === null) return unlimited(kind);
   const state = await peekLimit(buckets.usage(kind, actor.userId), { limit, windowSeconds: DAY_SECONDS });
-  const allowed = limit > 0 && state.used < limit;
+  // An operator's grant is stored as negative use: never show it as "-2 used".
+  const used = Math.max(state.used, 0);
+  const allowed = limit > 0 && used < limit;
   return {
     kind,
     allowed,
     limit,
-    used: state.used,
+    used,
     remaining: Math.max(limit - state.used, 0),
     resetAt: state.resetAt,
     message: allowed ? null : allowanceMessage(kind, limit),
@@ -131,7 +133,7 @@ export async function consumeAllowance(actor: Actor, kind: AllowanceKind): Promi
     kind,
     allowed: taken.allowed,
     limit,
-    used: taken.used,
+    used: Math.max(taken.used, 0),
     remaining: taken.remaining,
     resetAt: taken.resetAt,
     message: taken.allowed ? null : allowanceMessage(kind, limit),
