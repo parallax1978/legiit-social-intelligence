@@ -46,3 +46,6 @@ supabase/.branches/
 
 # local scratch
 /.local/
+
+# keep the template
+!.env.example
