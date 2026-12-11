@@ -10,21 +10,18 @@ import { env } from "@/lib/env";
 import { cn } from "@/lib/ui/cn";
 
 export const metadata: Metadata = {
-  title: "Developers: API, MCP server and browser extension",
+  title: "Developers: REST API",
   description:
-    "Use Legiit Intelligence from your own code with the REST API, from AI assistants with the MCP server, or on X with the browser extension. One developer key for all three.",
+    "Use Legiit Intelligence from your own code with the REST API.",
   alternates: { canonical: "/developers" },
 };
 
 const KEYS_PATH = "/settings/developer-keys";
-const EXTENSION_ZIP = "/downloads/legiit-intelligence-extension.zip";
 const EXAMPLE_KEY = "li_AbCd2345_…";
 
 const CONTENTS = [
   { id: "keys", title: "Developer keys" },
   { id: "api", title: "REST API" },
-  { id: "mcp", title: "MCP server" },
-  { id: "extension", title: "Browser extension" },
 ];
 
 const SCOPE_HELP: Record<Exclude<Scope, "none">, string> = {
@@ -36,12 +33,11 @@ const SCOPE_HELP: Record<Exclude<Scope, "none">, string> = {
 export default function DevelopersPage() {
   const site = env.siteUrl();
   const apiBase = `${site}/api/v1`;
-  const mcpUrl = `${site}/api/mcp`;
   return (
     <>
       <PageIntro kicker="Developers" title="Build with Legiit Intelligence">
-        Use the same research from your own code with the REST API, from an AI assistant with the MCP server, or straight from X with the browser
-        extension. All three act for your account with a developer key, and see exactly what you see in the app.
+        Use the same research from your own code with the REST API. It acts for your account with a developer key, and sees exactly what you see
+        in the app.
       </PageIntro>
 
       <Band className="pb-2">
@@ -59,7 +55,7 @@ export default function DevelopersPage() {
       </Band>
 
       {/* Keys ------------------------------------------------------------------------------------ */}
-      <DocSection id="keys" title="Developer keys" lead="One key works for the API, the MCP server and the extension.">
+      <DocSection id="keys" title="Developer keys" lead="A developer key gives your code access to the API.">
         <ol className="flex list-decimal flex-col gap-2 pl-5 marker:text-subtle">
           <li>
             Sign in and open{" "}
@@ -161,127 +157,6 @@ export default function DevelopersPage() {
         </div>
       </DocSection>
 
-      {/* MCP ------------------------------------------------------------------------------------- */}
-      <DocSection
-        id="mcp"
-        title="MCP server"
-        lead="Let an AI assistant that supports the Model Context Protocol research for you, with the evidence attached."
-      >
-        <dl className="grid gap-x-8 gap-y-4 sm:grid-cols-[10rem_1fr]">
-          <dt className="text-small font-medium text-fg">Server address</dt>
-          <dd className="min-w-0">
-            <InlineCode>{mcpUrl}</InlineCode>
-          </dd>
-          <dt className="text-small font-medium text-fg">Connection</dt>
-          <dd className="text-[0.9375rem] text-muted">Streamable HTTP. Each request stands on its own; nothing to keep open.</dd>
-          <dt className="text-small font-medium text-fg">Authentication</dt>
-          <dd className="text-[0.9375rem] text-muted">
-            Your developer key as a bearer token: <InlineCode>Authorization: Bearer &lt;your key&gt;</InlineCode>.
-          </dd>
-        </dl>
-
-        <div className="flex flex-col gap-4">
-          <h3 className="text-item text-fg">Add it to your MCP client</h3>
-          <p className="text-[0.9375rem] text-muted">
-            In a client that takes a command, such as Claude Code, add it with your key in the header:
-          </p>
-          <CodeBlock
-            label="Command line"
-            code={`claude mcp add --transport http legiit-intelligence ${mcpUrl} \\\n  --header "Authorization: Bearer ${EXAMPLE_KEY}"`}
-          />
-          <p className="text-[0.9375rem] text-muted">
-            Clients configured with a JSON file usually take this shape. Field names differ a little between clients, so check yours:
-          </p>
-          <CodeBlock
-            label="JSON configuration"
-            code={JSON.stringify(
-              { mcpServers: { "legiit-intelligence": { type: "http", url: mcpUrl, headers: { Authorization: `Bearer ${EXAMPLE_KEY}` } } } },
-              null,
-              2,
-            )}
-          />
-          <p className="text-[0.9375rem] text-muted">Use a key with the permissions the tools you want need. Keep the key out of shared files.</p>
-        </div>
-
-        <div className="flex flex-col gap-4">
-          <h3 className="text-item text-fg">Tools</h3>
-          <p className="text-[0.9375rem] text-muted">
-            Each tool says plainly what was measured and what is interpretation. Answers are short JSON with a one-line summary; ask for{" "}
-            <InlineCode>{'detail: "full"'}</InlineCode> to get a whole report.
-          </p>
-          <ul className="divide-y divide-line border-y border-line">
-            {MCP_TOOLS.map((tool) => (
-              <li key={tool.name} className="grid gap-1.5 py-3.5 sm:grid-cols-[13rem_6.5rem_1fr] sm:items-baseline sm:gap-6">
-                <InlineCode className="justify-self-start text-[0.875rem]">{tool.name}</InlineCode>
-                <span>
-                  <ScopeTag scope={tool.scope} />
-                </span>
-                <span className="text-[0.9375rem] text-muted">{tool.summary}</span>
-              </li>
-            ))}
-          </ul>
-        </div>
-      </DocSection>
-
-      {/* Extension ------------------------------------------------------------------------------- */}
-      <DocSection
-        id="extension"
-        title="Browser extension"
-        lead="Save a post, investigate it or get a report on its creator without leaving X."
-      >
-        <p className="text-[0.9375rem] text-muted">
-          It works in Google Chrome, Microsoft Edge, Brave and other Chromium browsers (version 110 or later). It is installed from a download; it is
-          not listed in any extension store.
-        </p>
-        <div>
-          <a href={EXTENSION_ZIP} download className={buttonClass("secondary", "md")}>
-            Download the extension (.zip)
-          </a>
-        </div>
-
-        <div className="grid gap-10 lg:grid-cols-2">
-          <div>
-            <h3 className="text-item text-fg">Install it</h3>
-            <ol className="mt-3 flex list-decimal flex-col gap-2 pl-5 text-[0.9375rem] text-muted marker:text-subtle">
-              <li>Download the zip above and unzip it. Keep the folder it makes: your browser loads the extension from it.</li>
-              <li>
-                Open your browser&rsquo;s extensions page: <InlineCode>chrome://extensions</InlineCode> (Chrome, Brave and most others) or{" "}
-                <InlineCode>edge://extensions</InlineCode> (Edge).
-              </li>
-              <li>Turn on Developer mode.</li>
-              <li>Choose Load unpacked and select the unzipped folder.</li>
-              <li>Pin Legiit Intelligence from the puzzle-piece menu in the toolbar. Its settings page opens by itself the first time.</li>
-            </ol>
-          </div>
-          <div>
-            <h3 className="text-item text-fg">Connect your account</h3>
-            <ol className="mt-3 flex list-decimal flex-col gap-2 pl-5 text-[0.9375rem] text-muted marker:text-subtle">
-              <li>
-                In Legiit Intelligence, open{" "}
-                <Link href={KEYS_PATH} className="font-medium text-accent underline underline-offset-4">
-                  Settings → Developer keys
-                </Link>{" "}
-                and create an extension key. Copy it.
-              </li>
-              <li>Open the extension&rsquo;s settings (click its toolbar button, then Settings), paste the key and choose Connect.</li>
-              <li>It shows the account you are connected as and what you have left today. Test connection checks again at any time.</li>
-            </ol>
-          </div>
-        </div>
-
-        <div>
-          <h3 className="text-item text-fg">What it sends</h3>
-          <ul className="mt-3 flex list-disc flex-col gap-1.5 pl-5 text-[0.9375rem] text-muted marker:text-subtle">
-            <li>Only the address of the post, or the handle of the profile, you choose, with your key, and only to Legiit Intelligence.</li>
-            <li>It never reads the pages you visit or their numbers. We measure every post ourselves.</li>
-            <li>
-              It asks only for <InlineCode>storage</InlineCode>, <InlineCode>activeTab</InlineCode>, <InlineCode>contextMenus</InlineCode> and access to
-              the Legiit Intelligence site. Your key stays in that browser; Disconnect removes it.
-            </li>
-            <li>Research and creator reports started from the extension count against the same daily allowances as in the app.</li>
-          </ul>
-        </div>
-      </DocSection>
     </>
   );
 }

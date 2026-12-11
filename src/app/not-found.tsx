@@ -11,7 +11,7 @@ export const metadata: Metadata = {
 const PLACES = [
   { href: "/topics", label: "Topics", body: "What is working, subject by subject." },
   { href: "/platforms", label: "Platforms", body: "Where we research today." },
-  { href: "/developers", label: "Developers", body: "The API, MCP server and browser extension." },
+  { href: "/developers", label: "Developers", body: "The REST API." },
 ];
 
 /** Any address that does not exist, anywhere on the site. */

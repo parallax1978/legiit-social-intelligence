@@ -3,7 +3,6 @@ import Link from "next/link";
 import { io } from "next/cache";
 import { Suspense } from "react";
 import { scopesFrom, keyStatus } from "@/components/settings/copy";
-import { ExtensionKeyPanel } from "@/components/settings/ExtensionKeyPanel";
 import { KeyCreateForm } from "@/components/settings/KeyCreateForm";
 import { KeyList, type ListedKey } from "@/components/settings/KeyList";
 import { SettingsLoadProblem, SettingsSection, SettingsSkeleton } from "@/components/settings/Section";
@@ -83,7 +82,6 @@ async function DeveloperKeys() {
         </Notice>
       ) : null}
 
-      <ExtensionKeyPanel disabled={!canCreate} hasExtensionKey={active.some((item) => item.createdVia === "extension")} />
 
       <section aria-labelledby="create-key-heading" className="flex flex-col gap-4">
         <div>

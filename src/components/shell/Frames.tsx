@@ -151,8 +151,6 @@ export function MarketingFooter() {
           title="Build with it"
           links={[
             { href: "/developers", label: "API" },
-            { href: "/developers#mcp", label: "MCP server" },
-            { href: "/developers#extension", label: "Browser extension" },
           ]}
         />
         <FooterColumn
