@@ -1,26 +1,340 @@
 @import "tailwindcss";
 
-:root {
-  --background: #ffffff;
-  --foreground: #171717;
+/* Dark theme is switched by a class on <html>, set before first paint (see layout.tsx). */
+@custom-variant dark (&:where(.dark, .dark *));
+
+/* ------------------------------------------------------------------------------------------------
+ * Legiit brand scales (Legiit Brand Guideline 2026: #8A12DC, #EB47AC, #101828, Inter)
+ * ---------------------------------------------------------------------------------------------- */
+@theme {
+  --font-sans: var(--font-inter), ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+
+  --color-brand-50: #faf4ff;
+  --color-brand-100: #f3e6ff;
+  --color-brand-200: #e8cfff;
+  --color-brand-300: #d5a6fe;
+  --color-brand-400: #bc6ef7;
+  --color-brand-500: #a23dec;
+  --color-brand-600: #8a12dc;
+  --color-brand-700: #7410b9;
+  --color-brand-800: #600f97;
+  --color-brand-900: #4d0e78;
+  --color-brand-950: #310452;
+
+  --color-pink-50: #fef1f9;
+  --color-pink-100: #fde4f4;
+  --color-pink-200: #fcc9ea;
+  --color-pink-300: #fa9fd8;
+  --color-pink-400: #f56ec2;
+  --color-pink-500: #eb47ac;
+  --color-pink-600: #d62790;
+  --color-pink-700: #b81a76;
+  --color-pink-800: #971861;
+  --color-pink-900: #7c1952;
+
+  --color-ink-25: #fcfcfd;
+  --color-ink-50: #f9fafb;
+  --color-ink-100: #f2f4f7;
+  --color-ink-200: #eaecf0;
+  --color-ink-300: #d0d5dd;
+  --color-ink-400: #98a2b3;
+  --color-ink-500: #667085;
+  --color-ink-600: #475467;
+  --color-ink-700: #344054;
+  --color-ink-800: #1d2939;
+  --color-ink-900: #101828;
+  --color-ink-950: #0c111d;
+
+  --radius-xs: 4px;
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+  --radius-xl: 20px;
+
+  --shadow-xs: 0 1px 2px rgb(16 24 40 / 0.05);
+  --shadow-sm: 0 1px 3px rgb(16 24 40 / 0.08), 0 1px 2px rgb(16 24 40 / 0.04);
+  --shadow-pop: 0 12px 32px -8px rgb(16 24 40 / 0.18), 0 2px 6px rgb(16 24 40 / 0.06);
+
+  /* Type roles: size, line height, tracking and weight travel together. */
+  --text-display: 3.5rem;
+  --text-display--line-height: 1.04;
+  --text-display--letter-spacing: -0.035em;
+  --text-display--font-weight: 650;
+
+  --text-headline: 2.5rem;
+  --text-headline--line-height: 1.1;
+  --text-headline--letter-spacing: -0.03em;
+  --text-headline--font-weight: 650;
+
+  --text-title: 1.75rem;
+  --text-title--line-height: 2.25rem;
+  --text-title--letter-spacing: -0.022em;
+  --text-title--font-weight: 650;
+
+  --text-section: 1.3125rem;
+  --text-section--line-height: 1.75rem;
+  --text-section--letter-spacing: -0.016em;
+  --text-section--font-weight: 600;
+
+  --text-item: 1.0625rem;
+  --text-item--line-height: 1.5rem;
+  --text-item--letter-spacing: -0.011em;
+  --text-item--font-weight: 600;
+
+  --text-lead: 1.125rem;
+  --text-lead--line-height: 1.75rem;
+  --text-lead--letter-spacing: -0.011em;
+
+  --text-body: 0.9375rem;
+  --text-body--line-height: 1.5rem;
+
+  --text-small: 0.8125rem;
+  --text-small--line-height: 1.25rem;
+
+  --text-label: 0.75rem;
+  --text-label--line-height: 1rem;
+  --text-label--letter-spacing: 0.04em;
+  --text-label--font-weight: 600;
+
+  --container-page: 75rem;
+  --container-reading: 45rem;
+
+  --ease-out-soft: cubic-bezier(0.22, 0.61, 0.36, 1);
 }
 
+/* Semantic colours: components use these names, never raw scale steps. */
 @theme inline {
-  --color-background: var(--background);
-  --color-foreground: var(--foreground);
-  --font-sans: var(--font-geist-sans);
-  --font-mono: var(--font-geist-mono);
+  --color-bg: var(--bg);
+  --color-surface: var(--surface);
+  --color-sunken: var(--surface-sunken);
+  --color-raised: var(--surface-raised);
+  --color-line: var(--border);
+  --color-line-strong: var(--border-strong);
+  --color-fg: var(--text);
+  --color-muted: var(--text-muted);
+  --color-subtle: var(--text-subtle);
+  --color-accent: var(--accent);
+  --color-accent-strong: var(--accent-strong);
+  --color-accent-soft: var(--accent-soft);
+  --color-on-accent: var(--on-accent);
+  --color-positive: var(--positive);
+  --color-positive-soft: var(--positive-soft);
+  --color-caution: var(--caution);
+  --color-caution-soft: var(--caution-soft);
+  --color-danger: var(--danger);
+  --color-danger-soft: var(--danger-soft);
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --background: #0a0a0a;
-    --foreground: #ededed;
+:root {
+  color-scheme: light;
+  --bg: #ffffff;
+  --surface: #ffffff;
+  --surface-sunken: #f9fafb;
+  --surface-raised: #ffffff;
+  --border: #eaecf0;
+  --border-strong: #d0d5dd;
+  --text: #101828;
+  --text-muted: #475467;
+  --text-subtle: #667085;
+  --accent: #8a12dc;
+  --accent-strong: #7410b9;
+  --accent-soft: #faf4ff;
+  --on-accent: #ffffff;
+  --positive: #067647;
+  --positive-soft: #ecfdf3;
+  --caution: #b54708;
+  --caution-soft: #fffaeb;
+  --danger: #b42318;
+  --danger-soft: #fef3f2;
+  --gradient-brand: linear-gradient(90deg, #8a12dc 0%, #eb47ac 100%);
+  --gradient-brand-hover: linear-gradient(90deg, #7a10c4 0%, #dc3a9d 100%);
+  --focus-ring: 0 0 0 3px rgb(138 18 220 / 0.28);
+  --header-bg: rgb(255 255 255 / 0.82);
+  --overlay: rgb(16 24 40 / 0.45);
+}
+
+.dark {
+  color-scheme: dark;
+  --bg: #0c111d;
+  --surface: #131a2a;
+  --surface-sunken: #0f1524;
+  --surface-raised: #182033;
+  --border: #232c3f;
+  --border-strong: #344054;
+  --text: #f2f4f7;
+  --text-muted: #98a2b3;
+  --text-subtle: #7b869b;
+  --accent: #bc6ef7;
+  --accent-strong: #d5a6fe;
+  --accent-soft: rgb(162 61 236 / 0.14);
+  --on-accent: #ffffff;
+  --positive: #47cd89;
+  --positive-soft: rgb(71 205 137 / 0.12);
+  --caution: #fdb022;
+  --caution-soft: rgb(253 176 34 / 0.12);
+  --danger: #f97066;
+  --danger-soft: rgb(249 112 102 / 0.12);
+  --focus-ring: 0 0 0 3px rgb(188 110 247 / 0.36);
+  --header-bg: rgb(12 17 29 / 0.78);
+  --overlay: rgb(3 6 14 / 0.66);
+}
+
+/* ------------------------------------------------------------------------------------------------
+ * Base
+ * ---------------------------------------------------------------------------------------------- */
+@layer base {
+  html {
+    -webkit-text-size-adjust: 100%;
+    text-size-adjust: 100%;
+    scroll-padding-top: 5rem;
+  }
+
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--font-sans);
+    font-size: 0.9375rem;
+    line-height: 1.5rem;
+    font-feature-settings: "cv11", "ss01", "calt";
+    font-optical-sizing: auto;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
+  }
+
+  ::selection {
+    background: rgb(138 18 220 / 0.2);
+  }
+
+  :focus-visible {
+    outline: none;
+    box-shadow: var(--focus-ring);
+    border-radius: var(--radius-sm);
+  }
+
+  a {
+    text-underline-offset: 3px;
+  }
+
+  button,
+  [role="button"],
+  summary {
+    cursor: pointer;
+  }
+
+  button:disabled,
+  [aria-disabled="true"] {
+    cursor: not-allowed;
+  }
+
+  summary::-webkit-details-marker {
+    display: none;
+  }
+
+  dialog {
+    color: inherit;
+  }
+
+  dialog::backdrop {
+    background: var(--overlay);
+    backdrop-filter: blur(2px);
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+      scroll-behavior: auto !important;
+    }
   }
 }
 
-body {
-  background: var(--background);
-  color: var(--foreground);
-  font-family: Arial, Helvetica, sans-serif;
+/* ------------------------------------------------------------------------------------------------
+ * Brand utilities
+ * ---------------------------------------------------------------------------------------------- */
+@utility bg-brand-gradient {
+  background-image: var(--gradient-brand);
+}
+
+@utility text-brand-gradient {
+  background-image: var(--gradient-brand);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+/* Numbers line up in columns and never jump when they change. */
+@utility nums {
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum", "cv11", "ss01";
+}
+
+/* Skeleton shimmer: content-shaped placeholders while data arrives. */
+@utility skeleton {
+  position: relative;
+  overflow: hidden;
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--text) 7%, transparent);
+  &::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    transform: translateX(-100%);
+    background: linear-gradient(90deg, transparent, color-mix(in srgb, var(--surface) 55%, transparent), transparent);
+    animation: skeleton-sweep 1.6s ease-in-out infinite;
+  }
+}
+
+@keyframes skeleton-sweep {
+  100% {
+    transform: translateX(100%);
+  }
+}
+
+@keyframes pulse-dot {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(0.82);
+  }
+}
+
+@utility animate-pulse-dot {
+  animation: pulse-dot 1.4s ease-in-out infinite;
+}
+
+@keyframes rise-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@utility animate-rise-in {
+  animation: rise-in 180ms var(--ease-out-soft) both;
+}
+
+/* Page gutters used by every shell. */
+@utility page-x {
+  padding-inline: 1rem;
+  @media (width >= 40rem) {
+    padding-inline: 1.5rem;
+  }
+}
+
+/* Long-form text keeps a comfortable measure. */
+@utility prose-measure {
+  max-width: 68ch;
 }
