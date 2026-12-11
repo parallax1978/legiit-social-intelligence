@@ -49,3 +49,8 @@ supabase/.branches/
 
 # keep the template
 !.env.example
+
+# browser tests
+/test-results/
+/playwright-report/
+/blob-report/

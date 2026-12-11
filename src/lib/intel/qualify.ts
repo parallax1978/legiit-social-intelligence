@@ -691,5 +691,7 @@ export const PROVEN_CLASSES: ReadonlySet<Classification> = new Set<Classificatio
 export function isProvenExample(a: Pick<Assessment, "classification" | "flags">): boolean {
   if (a.classification === "verified_outlier") return true;
   if (a.classification !== "high_performer") return false;
+  // A post whose view count was never observed is not proof, however strong its interactions look.
+  if (a.flags.viewsUnavailable) return false;
   return !a.flags.typicalForAccount && !a.flags.belowAccountUsual && !a.flags.largeAccountUnverified && !a.flags.weakEngagement;
 }

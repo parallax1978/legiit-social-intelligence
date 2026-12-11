@@ -352,3 +352,10 @@ describe("ordering", () => {
     expect(a.facts.ageHours).toBeNull();
   });
 });
+
+describe("proven examples need an observed view count", () => {
+  it("never treats a high performer without a view count as a proven example", () => {
+    expect(isProvenExample({ classification: "high_performer", flags: { viewsUnavailable: true } as never })).toBe(false);
+    expect(isProvenExample({ classification: "high_performer", flags: { viewsUnavailable: false } as never })).toBe(true);
+  });
+});
