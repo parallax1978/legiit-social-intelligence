@@ -944,6 +944,14 @@ isOneToOne: false
 "creator_report_add_cost":
 { Args: { "p_cost": number,"p_id": string }; Returns: undefined
                            },
+"decay_topic_demand":
+{ Args: { "p_factor"?: number,"p_follower_weight"?: number }; Returns: number
+                           },
+"due_topic_lenses":
+{ Args: { "p_limit"?: number,"p_min_demand"?: number,"p_now"?: string }; Returns: {
+              "demand_score": number,"lenses": (string)[],"never_swept": boolean,"topic_id": string
+            }[]
+                           },
 "enqueue_job":
 { Args: { "p_background"?: boolean,"p_dedupe_key"?: string,"p_kind": string,"p_lens"?: string,"p_max_attempts"?: number,"p_paid"?: boolean,"p_payload"?: Json,"p_priority"?: number,"p_run_at"?: string,"p_run_id"?: string,"p_user_id"?: string }; Returns: string
                            },
@@ -969,6 +977,9 @@ isOneToOne: false
 { Args: Record<PropertyKey, never>; Returns: {
               "jobs": number,"kind": string,"oldest": string,"status": string
             }[]
+                           },
+"record_lens_pass":
+{ Args: { "p_interval_minutes": number,"p_lens": string,"p_now"?: string,"p_run": string,"p_topic": string,"p_yield": number }; Returns: string
                            },
 "record_observations":
 { Args: { "p_items": Json }; Returns: number
