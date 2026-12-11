@@ -39,3 +39,10 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+# supabase local state
+supabase/.temp/
+supabase/.branches/
+
+# local scratch
+/.local/
